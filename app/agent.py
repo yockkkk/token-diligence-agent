@@ -71,6 +71,19 @@ def sourced_rows(snap: TokenSnapshot, onchain: OnchainSnapshot) -> list[dict]:
     return rows
 
 
+def _attribution(snap: TokenSnapshot) -> str:
+    if snap.provider == "coingecko":
+        text = "Market data by CoinGecko / GeckoTerminal. Onchain data via Solana JSON-RPC."
+    else:
+        text = "Market data by CoinMarketCap. Onchain data via Solana JSON-RPC."
+    sources = " ".join(p.source for p in snap.pools)
+    if "dexscreener" in sources or "DexScreener" in str(
+        snap.extra.get("served_by", "")
+    ):
+        text += " Pool/liquidity fallback data by DexScreener (disclosed per figure)."
+    return text
+
+
 def build_memo(
     snap: TokenSnapshot, onchain: OnchainSnapshot, metrics: dict, flags, score, grade
 ) -> dict:
@@ -158,11 +171,8 @@ def build_memo(
             "freeze_authority": onchain.freeze_authority,
         },
         "narrative": narrative,
-        "attribution": (
-            "Market data by CoinGecko / GeckoTerminal. Onchain data via Solana JSON-RPC."
-            if snap.provider == "coingecko"
-            else "Market data by CoinMarketCap. Onchain data via Solana JSON-RPC."
-        ),
+        "fallback_notes": snap.extra.get("fallback_notes", []),
+        "attribution": _attribution(snap),
     }
 
 
@@ -200,21 +210,66 @@ async def run_analysis(query: str, provider_name: str) -> AsyncIterator[dict]:
     mint: str | None = query if BASE58_RE.match(query) else None
     symbol: str | None = None if mint else query.upper()
 
+    note_cursor = {"cg": 0, "cmc": 0}
+
+    def drain_notes(provider, key: str) -> list[dict]:
+        events = []
+        notes = getattr(provider, "notes", [])
+        while note_cursor[key] < len(notes):
+            events.append(
+                {"type": "step", "step": "market", "message": notes[note_cursor[key]]}
+            )
+            note_cursor[key] += 1
+        return events
+
     if provider_name == "coinmarketcap":
         cmc = CMCProvider()
+        resolved = None
         if mint and not symbol:
             yield {"type": "step", "step": "resolve",
                    "message": "CMC provider resolves by symbol; looking up mint on CoinGecko first"}
             cg_snap = await cg.fetch(mint)
+            for ev in drain_notes(cg, "cg"):
+                yield ev
             symbol = cg_snap.symbol
+        elif cmc.live:
+            # CMC-first symbol resolution: the CMC map endpoint resolves
+            # the symbol without touching GeckoTerminal pool search.
+            try:
+                resolved = await cmc.resolve_symbol(symbol or "")
+            except Exception as exc:  # noqa: BLE001
+                yield {"type": "step", "step": "resolve",
+                       "message": f"CoinMarketCap map lookup failed ({exc}); "
+                                  "falling back to CoinGecko pool search"}
+            if resolved:
+                mint = mint or resolved.get("mint") or None
+                yield {"type": "step", "step": "resolve",
+                       "message": f"Resolved {symbol} via CoinMarketCap map "
+                                  f"(CMC id {resolved.get('id')}) to mint {mint}"}
+            else:
+                yield {"type": "step", "step": "resolve",
+                       "message": "CoinMarketCap map has no exact match; "
+                                  "falling back to CoinGecko pool search"}
+                candidates = await cg.search_token(query)
+                for ev in drain_notes(cg, "cg"):
+                    yield ev
+                if candidates:
+                    mint = candidates[0]["mint"]
+                    yield {"type": "step", "step": "resolve",
+                           "message": f"Resolved to mint {mint} via "
+                                      f"{candidates[0].get('source', 'pool search')}"}
         yield {"type": "step", "step": "market", "message": f"Fetching CoinMarketCap quotes for {symbol}"}
-        snap = await cmc.fetch_by_symbol(symbol or "")
+        snap = await cmc.fetch_by_symbol(symbol or "", resolved=resolved)
+        for ev in drain_notes(cmc, "cmc"):
+            yield ev
         mint = mint or snap.mint
         if mint:
             yield {"type": "step", "step": "market",
                    "message": "Enriching with CoinGecko onchain pools for liquidity structure"}
             try:
                 cg_snap = await cg.fetch(mint)
+                for ev in drain_notes(cg, "cg"):
+                    yield ev
                 snap.pools = cg_snap.pools
                 if snap.total_liquidity_usd is None or snap.total_liquidity_usd.value is None:
                     snap.total_liquidity_usd = cg_snap.total_liquidity_usd
@@ -223,15 +278,20 @@ async def run_analysis(query: str, provider_name: str) -> AsyncIterator[dict]:
     else:
         if not mint:
             candidates = await cg.search_token(query)
+            for ev in drain_notes(cg, "cg"):
+                yield ev
             if not candidates:
                 yield {"type": "error", "message": f"No Solana token found for '{query}'"}
                 return
             mint = candidates[0]["mint"]
             yield {"type": "step", "step": "resolve",
-                   "message": f"Resolved to mint {mint} (deepest pool)"}
+                   "message": f"Resolved to mint {mint} (deepest pool, "
+                              f"{candidates[0].get('source', 'pool search')})"}
         yield {"type": "step", "step": "market",
                "message": f"Fetching CoinGecko onchain data ({settings.coingecko_mode})"}
         snap = await cg.fetch(mint)
+        for ev in drain_notes(cg, "cg"):
+            yield ev
 
     yield {"type": "step", "step": "onchain",
            "message": "Reading Solana RPC: supply, authorities, largest accounts"}

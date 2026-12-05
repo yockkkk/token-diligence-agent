@@ -70,6 +70,19 @@ the CoinGecko Onchain API (Analyst plan, `x-cg-pro-api-key` header) —
 same paths and payload shape, higher limits. Data attribution is shown
 in the UI footer and in every memo.
 
+Rate-limit resilience: public endpoints throttle shared egress IPs
+(HTTP 429), so every CoinGecko/GeckoTerminal call retries with backoff
+(`Retry-After` honored, waits capped at 8s) and then walks a disclosed
+fallback chain — CoinGecko Onchain API (when a key is set) →
+GeckoTerminal public → CoinGecko public onchain endpoints →
+DexScreener public API for pool/liquidity data. Fallbacks are never
+silent: the step stream announces each hop, every figure keeps the
+source string of the endpoint that actually served it, and the memo
+carries `fallback_notes` plus a DexScreener attribution line whenever
+DexScreener data is used. With `COINGECKO_API_PLAN=demo`, the key is
+sent as `x-cg-demo-api-key` to the public CoinGecko onchain endpoints
+instead of the Analyst endpoints.
+
 ## How Solana is used
 
 - **Solana onchain data**: all market data is Solana DEX data via the
@@ -105,6 +118,11 @@ in the UI footer and in every memo.
 
 With `CMC_API_KEY` set, the CoinMarketCap provider calls:
 
+- `GET /v1/cryptocurrency/map` — symbol resolution (exact symbol on the
+  Solana platform with the best rank wins; quotes are then fetched by
+  CMC id, never by slug, so BONK resolves to Bonk, not megaBONK).
+  GeckoTerminal pool search is only a last resort when the CMC map has
+  no exact match.
 - `GET /v1/cryptocurrency/quotes/latest` — price, market cap, FDV, 24h
   volume, 24h/7d percent changes, circulating/total supply.
 - `GET /v1/cryptocurrency/info` — description, tags, platform contract.
@@ -166,7 +184,8 @@ See `.env.example`. Keys are read from environment variables only;
 
 | Variable | Purpose |
 |---|---|
-| `COINGECKO_API_KEY` | CoinGecko Onchain API (Analyst). Empty = public GeckoTerminal. |
+| `COINGECKO_API_KEY` | CoinGecko Onchain API (Analyst). Empty = public GeckoTerminal with disclosed fallbacks. |
+| `COINGECKO_API_PLAN` | `analyst` (default) or `demo` (key sent as `x-cg-demo-api-key` to public onchain endpoints). |
 | `CMC_API_KEY` | CoinMarketCap live mode. Empty = SAMPLE mode. |
 | `SOLANA_RPC_URL` | Primary Solana JSON-RPC endpoint (tried first). |
 | `SOLANA_RPC_URLS` | Optional comma-separated RPC fallback chain replacing the built-in public endpoints. |
@@ -204,6 +223,12 @@ Regenerate after UI changes by running the server and capturing the page.
 
 - Pool coverage is the first two GeckoTerminal pool pages (40 pools);
   reserve totals are labelled "tracked".
+- Public GeckoTerminal/CoinGecko endpoints rate-limit shared egress
+  IPs (e.g. free-tier hosting). The provider retries 429s with capped
+  backoff, then falls back CoinGecko public onchain → DexScreener,
+  disclosing each hop in the step stream and per-figure source
+  strings. `/api/analyze` returns an error JSON (HTTP 200) instead of
+  a 500 when every provider fails.
 - Public Solana RPC endpoints rate-limit `getTokenLargestAccounts`
   (HTTP 429 / method blocks). The client retries across a 13-endpoint
   fallback chain with backoff, per-endpoint cooldown, and extra

@@ -32,7 +32,10 @@ async def health() -> dict:
 
 @app.get("/api/search")
 async def search(q: str = Query(min_length=1)) -> dict:
-    results = await CoinGeckoProvider().search_token(q)
+    try:
+        results = await CoinGeckoProvider().search_token(q)
+    except Exception as exc:  # noqa: BLE001 - API must degrade, not 500
+        return {"query": q, "results": [], "error": str(exc)}
     return {"query": q, "results": results[:10]}
 
 
@@ -53,14 +56,17 @@ async def analyze_stream(
 @app.get("/api/analyze")
 async def analyze(q: str = Query(min_length=1), provider: str = Query("coingecko")) -> dict:
     memo = None
-    steps = []
-    async for event in run_analysis(q, provider):
-        if event["type"] == "memo":
-            memo = event["memo"]
-        elif event["type"] == "error":
-            return {"error": event["message"], "steps": steps}
-        else:
-            steps.append(event["message"])
+    steps: list[str] = []
+    try:
+        async for event in run_analysis(q, provider):
+            if event.get("type") == "memo":
+                memo = event.get("memo")
+            elif event.get("type") == "error":
+                return {"error": event.get("message", "analysis failed"), "steps": steps}
+            else:
+                steps.append(event.get("message", ""))
+    except Exception as exc:  # noqa: BLE001 - never surface a bare 500
+        return {"error": str(exc) or type(exc).__name__, "steps": steps}
     return {"steps": steps, "memo": memo}
 
 
