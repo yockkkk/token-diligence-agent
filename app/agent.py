@@ -105,8 +105,16 @@ def build_memo(
         conc_text = (
             "Holder concentration is unavailable right now (see holder section)."
         )
+    impostor_flags = [f for f in flags if f.code == "IMPOSTOR_TOKENS"]
+    impostor_text = (
+        f"Resolution rejected same-symbol impostor candidate(s); verify the "
+        f"mint address before trading. "
+        if impostor_flags
+        else ""
+    )
     narrative = (
-        f"{snap.name} ({snap.symbol}) trades at {fmt_usd(snap.price_usd.value if snap.price_usd else None)} "
+        impostor_text
+        + f"{snap.name} ({snap.symbol}) trades at {fmt_usd(snap.price_usd.value if snap.price_usd else None)} "
         f"with a market cap of {fmt_usd(snap.market_cap_usd.value if snap.market_cap_usd else None)} and "
         f"{fmt_usd(snap.total_liquidity_usd.value if snap.total_liquidity_usd else None)} of tracked DEX liquidity. "
         f"24h volume is {fmt_usd(snap.volume_24h_usd.value if snap.volume_24h_usd else None)} "
@@ -171,8 +179,51 @@ def build_memo(
             "freeze_authority": onchain.freeze_authority,
         },
         "narrative": narrative,
+        "resolution": snap.extra.get("resolution"),
         "fallback_notes": snap.extra.get("fallback_notes", []),
         "attribution": _attribution(snap),
+    }
+
+
+def _resolution_summary(resolution: dict) -> dict:
+    """Compact, memo-ready record of how the mint was chosen: the
+    chosen candidate's identity signals, every rejected same-symbol
+    candidate, and the CoinMarketCap cross-check outcome. The risk
+    engine reads this to raise the impostor-token flag."""
+    chosen = resolution["chosen"]
+    rejected = [
+        {
+            "mint": c["mint"],
+            "base_symbol": c.get("base_symbol", ""),
+            "holder_count": c.get("holder_count"),
+            "coingecko_coin_id": c.get("coingecko_coin_id"),
+            "reserve_usd": c.get("total_reserve_usd") or c.get("reserve_usd"),
+            "volume_24h_usd": c.get("volume_24h_usd"),
+            "pool_count": c.get("pool_count") or 0,
+        }
+        for c in resolution.get("rejected", [])
+    ]
+    chosen_holders = chosen.get("holder_count")
+    known_rejected = [
+        r["holder_count"] for r in rejected if r["holder_count"] is not None
+    ]
+    if not rejected:
+        highest = True
+    elif chosen_holders is None:
+        # Cannot confirm the chosen token leads on holders when its own
+        # count is unknown but a rejected candidate's is known.
+        highest = not known_rejected
+    else:
+        highest = all(chosen_holders >= h for h in known_rejected)
+    return {
+        "query": resolution.get("query", ""),
+        "chosen_mint": chosen["mint"],
+        "chosen_holder_count": chosen_holders,
+        "chosen_coingecko_coin_id": chosen.get("coingecko_coin_id"),
+        "rationale": resolution.get("rationale", ""),
+        "rejected": rejected,
+        "chosen_is_highest_holder": highest,
+        "cmc_crosscheck": resolution.get("cmc_crosscheck", {"status": "not_run"}),
     }
 
 
@@ -222,6 +273,8 @@ async def run_analysis(query: str, provider_name: str) -> AsyncIterator[dict]:
             note_cursor[key] += 1
         return events
 
+    resolution: dict | None = None
+
     if provider_name == "coinmarketcap":
         cmc = CMCProvider()
         resolved = None
@@ -249,20 +302,22 @@ async def run_analysis(query: str, provider_name: str) -> AsyncIterator[dict]:
             else:
                 yield {"type": "step", "step": "resolve",
                        "message": "CoinMarketCap map has no exact match; "
-                                  "falling back to CoinGecko pool search"}
-                candidates = await cg.search_token(query)
+                                  "falling back to scored CoinGecko resolution"}
+                resolution = await cg.resolve_token(query)
                 for ev in drain_notes(cg, "cg"):
                     yield ev
-                if candidates:
-                    mint = candidates[0]["mint"]
+                if resolution:
+                    mint = resolution["chosen"]["mint"]
                     yield {"type": "step", "step": "resolve",
-                           "message": f"Resolved to mint {mint} via "
-                                      f"{candidates[0].get('source', 'pool search')}"}
+                           "message": f"Resolved to mint {mint} "
+                                      f"({resolution['rationale']})"}
         yield {"type": "step", "step": "market", "message": f"Fetching CoinMarketCap quotes for {symbol}"}
         snap = await cmc.fetch_by_symbol(symbol or "", resolved=resolved)
         for ev in drain_notes(cmc, "cmc"):
             yield ev
         mint = mint or snap.mint
+        if resolution:
+            snap.extra["resolution"] = _resolution_summary(resolution)
         if mint:
             yield {"type": "step", "step": "market",
                    "message": "Enriching with CoinGecko onchain pools for liquidity structure"}
@@ -277,21 +332,105 @@ async def run_analysis(query: str, provider_name: str) -> AsyncIterator[dict]:
                 snap.extra["pool_enrichment_error"] = str(exc)
     else:
         if not mint:
-            candidates = await cg.search_token(query)
+            # Scored resolution: every same-symbol candidate is scored on
+            # holders, CoinGecko coin id, gt_score, volume and
+            # volume-discounted reserve — never pool depth alone, which
+            # impostor tokens can fake with one deep idle pool.
+            resolution = await cg.resolve_token(query)
             for ev in drain_notes(cg, "cg"):
                 yield ev
-            if not candidates:
+            if not resolution:
                 yield {"type": "error", "message": f"No Solana token found for '{query}'"}
                 return
-            mint = candidates[0]["mint"]
+            mint = resolution["chosen"]["mint"]
             yield {"type": "step", "step": "resolve",
-                   "message": f"Resolved to mint {mint} (deepest pool, "
-                              f"{candidates[0].get('source', 'pool search')})"}
+                   "message": f"Resolved to mint {mint} ({resolution['rationale']})"}
+
+            # Cross-check against CoinMarketCap's canonical platform
+            # address when a CMC key is configured. CMC's map is an
+            # independent identity source: if it names a different
+            # Solana mint for this symbol, the CMC mint wins and the
+            # switch is disclosed in the step stream and the memo.
+            cmc = CMCProvider()
+            if cmc.live:
+                cmc_resolved = None
+                try:
+                    cmc_resolved = await cmc.resolve_symbol(symbol or "")
+                except Exception as exc:  # noqa: BLE001
+                    yield {"type": "step", "step": "resolve",
+                           "message": f"CoinMarketCap cross-check unavailable ({exc}); "
+                                      "keeping CoinGecko resolution"}
+                cmc_mint = (cmc_resolved or {}).get("mint") or ""
+                if cmc_mint and cmc_mint == mint:
+                    resolution["cmc_crosscheck"] = {
+                        "status": "agree",
+                        "cmc_mint": cmc_mint,
+                        "cmc_id": cmc_resolved.get("id"),
+                    }
+                    yield {"type": "step", "step": "resolve",
+                           "message": f"CoinMarketCap map agrees: {symbol} "
+                                      f"platform address matches {mint}"}
+                elif cmc_mint:
+                    cg_top = mint
+                    yield {"type": "step", "step": "resolve",
+                           "message": f"CoinMarketCap map lists a different Solana "
+                                      f"address for {symbol} ({cmc_mint}); switching "
+                                      f"from CoinGecko candidate {cg_top} to the "
+                                      f"CoinMarketCap mint"}
+                    mint = cmc_mint
+                    switched = next(
+                        (c for c in resolution["candidates"] if c["mint"] == cmc_mint),
+                        None,
+                    )
+                    if switched is None:
+                        switched = {
+                            "mint": cmc_mint,
+                            "base_symbol": symbol or "",
+                            "exact_symbol_match": True,
+                            "reserve_usd": None,
+                            "total_reserve_usd": None,
+                            "volume_24h_usd": None,
+                            "pool_count": 0,
+                            "holder_count": None,
+                            "coingecko_coin_id": None,
+                            "gt_score": None,
+                            "source": "GET /v1/cryptocurrency/map (CoinMarketCap)",
+                        }
+                        info = await cg.fetch_token_info(cmc_mint)
+                        for ev in drain_notes(cg, "cg"):
+                            yield ev
+                        if info:
+                            switched["holder_count"] = info.get("holder_count")
+                            switched["coingecko_coin_id"] = info.get(
+                                "coingecko_coin_id"
+                            )
+                            switched["gt_score"] = info.get("gt_score")
+                    resolution["rejected"] = [
+                        c for c in resolution["candidates"] if c["mint"] != cmc_mint
+                    ]
+                    resolution["chosen"] = switched
+                    resolution["cmc_crosscheck"] = {
+                        "status": "switched",
+                        "cmc_mint": cmc_mint,
+                        "cmc_id": cmc_resolved.get("id"),
+                        "coingecko_top_mint": cg_top,
+                    }
+                    resolution["rationale"] = (
+                        f"CoinMarketCap platform address for {symbol}; "
+                        f"CoinGecko top candidate {cg_top} rejected"
+                    )
+                else:
+                    resolution["cmc_crosscheck"] = {"status": "no_cmc_match"}
+                    yield {"type": "step", "step": "resolve",
+                           "message": f"CoinMarketCap map has no Solana address for "
+                                      f"{symbol}; keeping CoinGecko resolution"}
         yield {"type": "step", "step": "market",
                "message": f"Fetching CoinGecko onchain data ({settings.coingecko_mode})"}
         snap = await cg.fetch(mint)
         for ev in drain_notes(cg, "cg"):
             yield ev
+        if resolution:
+            snap.extra["resolution"] = _resolution_summary(resolution)
 
     yield {"type": "step", "step": "onchain",
            "message": "Reading Solana RPC: supply, authorities, largest accounts"}

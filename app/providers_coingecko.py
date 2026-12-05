@@ -28,6 +28,7 @@ DexScreener fallback:
 from __future__ import annotations
 
 import asyncio
+import math
 import random
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -45,6 +46,10 @@ DEXSCREENER_BASE = "https://api.dexscreener.com"
 MAX_ATTEMPTS_PER_ENDPOINT = 3
 MAX_RETRY_WAIT_S = 8.0
 BASE_BACKOFF_S = 1.0
+# Token-info enrichment is one extra call per candidate; cap it so a
+# symbol with dozens of clones cannot stall resolution. Candidates
+# beyond the cap are still scored on pool data alone.
+MAX_ENRICHED_CANDIDATES = 6
 
 
 def _f(v) -> float | None:
@@ -222,12 +227,16 @@ class CoinGeckoProvider:
     # -- search / resolve ------------------------------------------------
 
     async def search_token(self, query: str) -> list[dict]:
-        """Resolve a symbol/name query to candidate Solana tokens via pools.
+        """Find candidate Solana tokens for a symbol/name query via pools.
 
-        Pools whose base symbol exactly matches the query rank first, so a
-        search for BONK returns BONK itself rather than an unrelated token
-        that merely trades against it. Falls back to DexScreener search
-        when every CoinGecko/GeckoTerminal endpoint is unavailable.
+        Pools are aggregated per mint (pool count, total reserve, total
+        24h volume, deepest single pool). Exact base-symbol matches rank
+        first at this stage, but the final choice is made by
+        ``resolve_token``, which scores every candidate — pool depth
+        alone must never decide identity, because impostor tokens can
+        park a large reserve in one pool with almost no trading. Falls
+        back to DexScreener search when every CoinGecko/GeckoTerminal
+        endpoint is unavailable.
         """
         try:
             data = await self._get(f"/search/pools?query={query}&network=solana")
@@ -245,21 +254,39 @@ class CoinGeckoProvider:
             base = rel.get("base_token", {}).get("data", {})
             token_id = base.get("id", "")
             mint = token_id.split("_", 1)[-1] if "_" in token_id else token_id
-            if not mint or mint in seen:
+            if not mint:
                 continue
-            pool_name = pool.get("attributes", {}).get("name", "")
+            attrs = pool.get("attributes", {})
+            pool_name = attrs.get("name", "")
             base_symbol = pool_name.split("/")[0].strip().upper() if pool_name else ""
-            seen[mint] = {
-                "mint": mint,
-                "pool_name": pool_name,
-                "base_symbol": base_symbol,
-                "exact_symbol_match": base_symbol == q,
-                "reserve_usd": _f(pool.get("attributes", {}).get("reserve_in_usd")),
-                "source": f"GET {self._served_base}/search/pools",
-            }
+            reserve = _f(attrs.get("reserve_in_usd")) or 0.0
+            volume = _f((attrs.get("volume_usd") or {}).get("h24")) or 0.0
+            cand = seen.get(mint)
+            if cand is None:
+                cand = {
+                    "mint": mint,
+                    "pool_name": pool_name,
+                    "base_symbol": base_symbol,
+                    "exact_symbol_match": base_symbol == q,
+                    "reserve_usd": reserve,
+                    "total_reserve_usd": 0.0,
+                    "volume_24h_usd": 0.0,
+                    "pool_count": 0,
+                    "holder_count": None,
+                    "coingecko_coin_id": None,
+                    "gt_score": None,
+                    "source": f"GET {self._served_base}/search/pools",
+                }
+                seen[mint] = cand
+            cand["pool_count"] += 1
+            cand["total_reserve_usd"] += reserve
+            cand["volume_24h_usd"] += volume
+            if reserve >= (cand["reserve_usd"] or 0):
+                cand["reserve_usd"] = reserve
+                cand["pool_name"] = pool_name
         return sorted(
             seen.values(),
-            key=lambda x: (x["exact_symbol_match"], x["reserve_usd"] or 0),
+            key=lambda x: (x["exact_symbol_match"], x["total_reserve_usd"] or 0),
             reverse=True,
         )
 
@@ -273,24 +300,162 @@ class CoinGeckoProvider:
             mint = base.get("address", "")
             if not mint:
                 continue
-            reserve = _f((pair.get("liquidity") or {}).get("usd"))
-            existing = seen.get(mint)
-            if existing and (existing["reserve_usd"] or 0) >= (reserve or 0):
-                continue
-            seen[mint] = {
-                "mint": mint,
-                "pool_name": f"{base.get('symbol', '')} / "
-                f"{(pair.get('quoteToken') or {}).get('symbol', '')}",
-                "base_symbol": (base.get("symbol") or "").upper(),
-                "exact_symbol_match": (base.get("symbol") or "").upper() == q,
-                "reserve_usd": reserve,
-                "source": f"GET {DEXSCREENER_BASE}/latest/dex/search",
-            }
+            reserve = _f((pair.get("liquidity") or {}).get("usd")) or 0.0
+            volume = _f((pair.get("volume") or {}).get("h24")) or 0.0
+            cand = seen.get(mint)
+            if cand is None:
+                cand = {
+                    "mint": mint,
+                    "pool_name": f"{base.get('symbol', '')} / "
+                    f"{(pair.get('quoteToken') or {}).get('symbol', '')}",
+                    "base_symbol": (base.get("symbol") or "").upper(),
+                    "exact_symbol_match": (base.get("symbol") or "").upper() == q,
+                    "reserve_usd": reserve,
+                    "total_reserve_usd": 0.0,
+                    "volume_24h_usd": 0.0,
+                    "pool_count": 0,
+                    "holder_count": None,
+                    "coingecko_coin_id": None,
+                    "gt_score": None,
+                    "source": f"GET {DEXSCREENER_BASE}/latest/dex/search",
+                }
+                seen[mint] = cand
+            cand["pool_count"] += 1
+            cand["total_reserve_usd"] += reserve
+            cand["volume_24h_usd"] += volume
+            if reserve >= (cand["reserve_usd"] or 0):
+                cand["reserve_usd"] = reserve
         return sorted(
             seen.values(),
-            key=lambda x: (x["exact_symbol_match"], x["reserve_usd"] or 0),
+            key=lambda x: (x["exact_symbol_match"], x["total_reserve_usd"] or 0),
             reverse=True,
         )
+
+    # -- candidate enrichment + scored resolution -------------------------
+
+    @staticmethod
+    def parse_token_info(payload: dict) -> dict:
+        """Identity signals from a token-info payload: holder count,
+        CoinGecko coin id, gt_score. gt_score arrives either as a plain
+        number or as an object with a ``score`` field; both parse."""
+        attr = (payload.get("data") or {}).get("attributes") or {}
+        holders = attr.get("holders") if isinstance(attr.get("holders"), dict) else {}
+        count = holders.get("count")
+        try:
+            count = int(count) if count is not None else None
+        except (TypeError, ValueError):
+            count = None
+        gt_raw = attr.get("gt_score")
+        gt = _f(gt_raw.get("score")) if isinstance(gt_raw, dict) else _f(gt_raw)
+        return {
+            "holder_count": count,
+            "coingecko_coin_id": attr.get("coingecko_coin_id"),
+            "gt_score": gt,
+            "name": attr.get("name", ""),
+            "symbol": attr.get("symbol", ""),
+        }
+
+    async def fetch_token_info(self, mint: str) -> dict | None:
+        """Token-info identity signals for one mint. Falls back to the
+        token endpoint (coin id + volume, no holder count) when the
+        info endpoint is unavailable; None when both fail."""
+        try:
+            payload = await self._get(f"/networks/solana/tokens/{mint}/info")
+            info = self.parse_token_info(payload)
+            info["source"] = (
+                f"GET {self._served_base}/networks/solana/tokens/{{address}}/info"
+            )
+            return info
+        except Exception as exc:  # noqa: BLE001 - enrichment is best-effort
+            self.notes.append(
+                f"Token-info lookup failed for {mint} ({_short_error(exc)}); "
+                "trying token endpoint for identity signals"
+            )
+        try:
+            payload = await self._get(f"/networks/solana/tokens/{mint}")
+            attr = (payload.get("data") or {}).get("attributes") or {}
+            return {
+                "holder_count": None,
+                "coingecko_coin_id": attr.get("coingecko_coin_id"),
+                "gt_score": None,
+                "name": attr.get("name", ""),
+                "symbol": attr.get("symbol", ""),
+                "volume_24h_usd": _f((attr.get("volume_usd") or {}).get("h24")),
+                "total_reserve_usd": _f(attr.get("total_reserve_in_usd")),
+                "source": (
+                    f"GET {self._served_base}/networks/solana/tokens/{{address}}"
+                ),
+            }
+        except Exception as exc:  # noqa: BLE001
+            self.notes.append(
+                f"Identity signals unavailable for {mint} ({_short_error(exc)})"
+            )
+            return None
+
+    async def resolve_token(self, query: str) -> dict | None:
+        """Score every same-symbol candidate and pick the real token.
+
+        Pool search finds candidates; token-info enrichment adds holder
+        count, CoinGecko coin id and gt_score; ``score_candidate``
+        combines them with 24h volume and volume-discounted reserve so
+        a clone with one deep, idle pool cannot outrank the canonical
+        token. Returns {chosen, candidates, rejected, rationale} or
+        None when search finds nothing.
+        """
+        candidates = await self.search_token(query)
+        if not candidates:
+            return None
+        exact = [c for c in candidates if c["exact_symbol_match"]]
+        pool = exact or candidates
+
+        async def enrich(cand: dict) -> None:
+            info = await self.fetch_token_info(cand["mint"])
+            if not info:
+                return
+            cand["holder_count"] = info.get("holder_count")
+            cand["coingecko_coin_id"] = info.get("coingecko_coin_id")
+            cand["gt_score"] = info.get("gt_score")
+            cand["info_source"] = info.get("source", "")
+            # Token-endpoint fallback figures only fill gaps the pool
+            # aggregation left empty.
+            if info.get("volume_24h_usd") is not None and not cand.get(
+                "volume_24h_usd"
+            ):
+                cand["volume_24h_usd"] = info["volume_24h_usd"]
+            if info.get("total_reserve_usd") is not None and not cand.get(
+                "total_reserve_usd"
+            ):
+                cand["total_reserve_usd"] = info["total_reserve_usd"]
+
+        # Sequential on purpose: enrichment shares the provider's
+        # fallback-chain state (_served_base, notes), and per-figure
+        # source labels must name the endpoint that actually served
+        # each candidate. Six short calls are cheap; mislabeled
+        # provenance is not.
+        for cand in pool[:MAX_ENRICHED_CANDIDATES]:
+            await enrich(cand)
+
+        for cand in pool:
+            cand["score"], cand["score_reasons"] = score_candidate(cand)
+        ranked = sorted(
+            pool,
+            key=lambda c: (
+                c["score"],
+                c["holder_count"] or 0,
+                c["total_reserve_usd"] or 0,
+            ),
+            reverse=True,
+        )
+        chosen = ranked[0]
+        rejected = ranked[1:]
+        rationale = resolution_rationale(chosen, rejected)
+        return {
+            "query": query,
+            "chosen": chosen,
+            "candidates": ranked,
+            "rejected": rejected,
+            "rationale": rationale,
+        }
 
     # -- parsers ----------------------------------------------------------
 
@@ -482,3 +647,82 @@ def _short_error(exc: Exception) -> str:
         return f"HTTP {exc.response.status_code}"
     text = str(exc)
     return text[:120] if text else type(exc).__name__
+
+
+# -- candidate scoring -----------------------------------------------------
+#
+# Symbol resolution scores identity, not pool depth. A canonical token
+# has many holders, a CoinGecko coin id, a decent gt_score and real
+# trading volume; an impostor typically has a handful of holders, no
+# coin id, and sometimes one deep pool whose reserve never trades
+# (fake depth). Weights are log-scaled so orders of magnitude decide,
+# and reserve only counts in proportion to the volume that validates
+# it: full credit when 24h volume is at least 1% of reserve, linearly
+# discounted below that, minimal credit when volume is unknown.
+
+
+def score_candidate(cand: dict) -> tuple[float, list[str]]:
+    """Score one resolution candidate; returns (score, reason strings)."""
+    score = 0.0
+    reasons: list[str] = []
+
+    if cand.get("exact_symbol_match"):
+        score += 25.0
+        reasons.append("exact symbol match")
+
+    holders = cand.get("holder_count")
+    if holders is not None:
+        score += 10.0 * math.log10(holders + 1)
+        reasons.append(f"{holders:,} holders")
+    else:
+        reasons.append("holder count unavailable")
+
+    coin_id = cand.get("coingecko_coin_id")
+    if coin_id:
+        score += 40.0
+        reasons.append(f"CoinGecko coin id '{coin_id}'")
+    else:
+        reasons.append("no CoinGecko coin id")
+
+    gt = cand.get("gt_score")
+    if gt is not None:
+        score += 0.3 * max(0.0, min(100.0, gt))
+        reasons.append(f"gt_score {gt:g}")
+
+    volume = cand.get("volume_24h_usd")
+    reserve = cand.get("total_reserve_usd") or cand.get("reserve_usd") or 0.0
+    if volume is not None:
+        score += 5.0 * math.log10(volume + 1)
+        reasons.append(f"24h volume ${volume:,.0f}")
+    if reserve > 0:
+        if volume is None:
+            effective = reserve * 0.05
+            reasons.append("reserve unverified (no volume data)")
+        else:
+            ratio = volume / reserve
+            effective = reserve * min(1.0, ratio / 0.01)
+            if reserve >= 100_000 and ratio < 0.001:
+                reasons.append(
+                    "deep reserve with negligible volume (fake-depth discount)"
+                )
+        score += 5.0 * math.log10(effective + 1)
+    return round(score, 2), reasons
+
+
+def resolution_rationale(chosen: dict, rejected: list[dict]) -> str:
+    """One-line human rationale for the step stream and the memo."""
+    parts: list[str] = []
+    holders = chosen.get("holder_count")
+    if holders is not None:
+        parts.append(f"{holders:,} holders")
+    if chosen.get("coingecko_coin_id"):
+        parts.append(f"CoinGecko coin id '{chosen['coingecko_coin_id']}'")
+    if chosen.get("gt_score") is not None:
+        parts.append(f"gt_score {chosen['gt_score']:g}")
+    if chosen.get("volume_24h_usd") is not None:
+        parts.append(f"24h volume ${chosen['volume_24h_usd']:,.0f}")
+    if rejected:
+        parts.append(
+            f"{len(rejected)} same-symbol candidate(s) rejected"
+        )
+    return ", ".join(parts) if parts else "best-scoring candidate"

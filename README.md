@@ -58,11 +58,27 @@ Endpoints called (Solana network):
   total reserve, volume, supply.
 - `GET /networks/solana/tokens/{address}/pools` — pool list with
   reserves, volumes, price changes, creation timestamps (2 pages).
-- `GET /search/pools?query={symbol}&network=solana` — symbol → mint
-  resolution (exact base-symbol matches rank first).
-- `GET /networks/solana/tokens/{address}/info` — holder distribution
-  fallback (aggregate buckets: top-10 share, holder count) used only
-  when Solana RPC largest-accounts data is unavailable.
+- `GET /search/pools?query={symbol}&network=solana` — finds candidate
+  tokens for a symbol (pools aggregated per mint).
+- `GET /networks/solana/tokens/{address}/info` — identity signals for
+  resolution scoring (holder count, CoinGecko coin id, gt_score), and
+  the holder-distribution fallback (aggregate buckets: top-10 share,
+  holder count) used when Solana RPC largest-accounts data is
+  unavailable.
+
+Symbol resolution scores identity, never pool depth alone. Every
+same-symbol candidate is scored on holder count, CoinGecko coin id
+presence, gt_score, 24h volume, and reserve discounted by the volume
+that validates it (a deep pool with negligible volume — the classic
+impostor pattern — earns almost no reserve credit). The step stream
+states the rationale (e.g. "Resolved to mint DezXAZ… (1,015,140
+holders, CoinGecko coin id 'bonk'; 1 same-symbol candidate(s)
+rejected)"), rejected same-symbol candidates raise a "Same-symbol
+impostor tokens detected" risk flag listing their mints and holder
+counts, and when a CoinMarketCap key is configured the CMC map's
+Solana platform address cross-checks the result — on disagreement the
+CMC mint wins and the switch is disclosed. Direct mint input is
+always exact and skips scoring.
 
 Modes: without a key the agent uses the public GeckoTerminal endpoints
 (real data, rate-limited). With `COINGECKO_API_KEY` set it switches to
@@ -142,7 +158,10 @@ with a real key. Switching is one environment variable.
 `app/agent.py` runs an explicit step machine with shared state
 (LangGraph-style nodes):
 
-1. **Resolve** — mint passthrough, or symbol → mint via pool search.
+1. **Resolve** — mint passthrough (exact), or scored symbol → mint
+   resolution over all same-symbol candidates (holders, coin id,
+   gt_score, volume, volume-discounted reserve) with a CoinMarketCap
+   map cross-check when a CMC key is configured.
 2. **Market data** — selected provider snapshot (sourced figures).
 3. **Onchain data** — Solana RPC supply/authorities/holders.
 4. **Metrics** — volume/liquidity, FDV/mcap, liquidity/mcap, dominant

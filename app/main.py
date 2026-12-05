@@ -33,10 +33,17 @@ async def health() -> dict:
 @app.get("/api/search")
 async def search(q: str = Query(min_length=1)) -> dict:
     try:
-        results = await CoinGeckoProvider().search_token(q)
+        resolution = await CoinGeckoProvider().resolve_token(q)
     except Exception as exc:  # noqa: BLE001 - API must degrade, not 500
         return {"query": q, "results": [], "error": str(exc)}
-    return {"query": q, "results": results[:10]}
+    if not resolution:
+        return {"query": q, "results": []}
+    return {
+        "query": q,
+        "results": resolution["candidates"][:10],
+        "chosen_mint": resolution["chosen"]["mint"],
+        "rationale": resolution["rationale"],
+    }
 
 
 @app.get("/api/analyze/stream")

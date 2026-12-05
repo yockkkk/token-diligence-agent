@@ -118,6 +118,53 @@ def evaluate(
             "A freeze authority exists; holder accounts can be frozen.",
             f"freezeAuthority={onchain.freeze_authority}")
 
+    # Same-symbol impostors found during symbol resolution. The flag
+    # fires whenever rejected same-symbol candidates with pools exist:
+    # informational (low) when the chosen token is confirmed as the
+    # highest-holder candidate, medium when it is not — identity is
+    # less certain then, and a symbol alone never identifies a token.
+    resolution = snap.extra.get("resolution") or {}
+    rejected = [
+        r
+        for r in resolution.get("rejected", [])
+        if ((r.get("pool_count") or 0) > 0 or r.get("reserve_usd"))
+        and (
+            not r.get("base_symbol")
+            or r["base_symbol"] == (snap.symbol or "").upper()
+        )
+    ]
+    if rejected:
+        def _holders_text(r):
+            h = r.get("holder_count")
+            return f"{h:,} holders" if h is not None else "holder count unavailable"
+
+        listing = "; ".join(
+            f"{r['mint']} ({_holders_text(r)})" for r in rejected
+        )
+        crosscheck = resolution.get("cmc_crosscheck") or {}
+        switch_note = ""
+        if crosscheck.get("status") == "switched":
+            switch_note = (
+                f" CoinMarketCap's platform address disagreed with the "
+                f"CoinGecko top candidate ({crosscheck.get('coingecko_top_mint')}); "
+                f"this memo follows the CoinMarketCap mint."
+            )
+        highest = resolution.get("chosen_is_highest_holder", True)
+        add(
+            "IMPOSTOR_TOKENS",
+            "low" if highest else "medium",
+            "Same-symbol impostor tokens detected",
+            f"{len(rejected)} other Solana token(s) trade under symbol "
+            f"{snap.symbol} and were rejected during resolution: {listing}. "
+            f"This memo covers mint {resolution.get('chosen_mint') or snap.mint} "
+            f"({resolution.get('rationale', 'best-scoring candidate')})."
+            f"{switch_note} Verify the mint address before trading; the "
+            f"symbol alone does not identify a token.",
+            "rejected=" + ",".join(
+                f"{r['mint']}:{r.get('holder_count')}" for r in rejected
+            ),
+        )
+
     change = v(snap.price_change_24h_pct)
     if change is not None and abs(change) > 50:
         add("PRICE_SHOCK", "high", "Extreme 24h price move",
