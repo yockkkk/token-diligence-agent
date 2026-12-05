@@ -28,6 +28,12 @@ from .config import settings
 from .models import Sourced, TokenSnapshot
 
 BASE = "https://pro-api.coinmarketcap.com"
+# Figure source strings name the full endpoint URL so a memo reader can
+# see at a glance that CMC-mode market figures came from CoinMarketCap,
+# never from a CoinGecko onchain endpoint.
+QUOTES_SRC = f"GET {BASE}/v1/cryptocurrency/quotes/latest"
+MAP_SRC = f"GET {BASE}/v1/cryptocurrency/map"
+INFO_SRC = f"GET {BASE}/v1/cryptocurrency/info"
 SAMPLE_PATH = Path(__file__).with_name("cmc_sample.json")
 
 
@@ -137,7 +143,7 @@ class CMCProvider:
             "symbol": (entry.get("symbol") or symbol).upper(),
             "mint": platform.get("token_address", ""),
             "rank": entry.get("rank"),
-            "source": "GET /v1/cryptocurrency/map",
+            "source": MAP_SRC,
         }
 
     # -- parsing -------------------------------------------------------------
@@ -162,7 +168,7 @@ class CMCProvider:
     ) -> TokenSnapshot:
         quote = (data.get("quote") or {}).get("USD") or {}
         platform = data.get("platform") or {}
-        src = "GET /v1/cryptocurrency/quotes/latest" + (" [SAMPLE]" if sample else "")
+        src = QUOTES_SRC + (" [SAMPLE]" if sample else "")
         return TokenSnapshot(
             provider=self.name,
             sample=sample,
@@ -224,7 +230,7 @@ class CMCProvider:
                 {"symbol": symbol.upper(), "convert": "USD"},
             )
             snap = self.parse_quotes(payload, symbol, sample=False)
-            snap.extra["resolved_via"] = "GET /v1/cryptocurrency/quotes/latest (symbol)"
+            snap.extra["resolved_via"] = QUOTES_SRC + " (symbol)"
             info_params = {"symbol": symbol.upper()}
 
         try:
@@ -239,6 +245,7 @@ class CMCProvider:
                 info_data = info_data[0] if info_data else {}
             snap.extra["description"] = (info_data.get("description") or "")[:400]
             snap.extra["tags"] = info_data.get("tags") or []
+            snap.extra["info_source"] = INFO_SRC
         except httpx.HTTPError:
             snap.extra["info_error"] = "cryptocurrency/info call failed"
         if self.notes:

@@ -47,25 +47,40 @@ def evaluate(
             "The largest pool holds over 60% of liquidity.",
             f"dominant_pool_share={share:.1f}%")
 
+    # Derived ratios disclose which provider served each side: in CMC
+    # mode volume/FDV/market cap are CoinMarketCap quotes figures while
+    # liquidity is CoinGecko onchain, and the evidence says so.
+    fs = metrics.get("figure_sources") or {}
+    vtl_src = (
+        f" (volume: {fs['volume_24h']}; liquidity: {fs['liquidity']})"
+        if fs.get("volume_24h") and fs.get("liquidity")
+        else ""
+    )
+    fdv_src = (
+        f" (FDV: {fs['fdv']}; market cap: {fs['market_cap']})"
+        if fs.get("fdv") and fs.get("market_cap")
+        else ""
+    )
+
     vtl = metrics.get("volume_to_liquidity")
     if vtl is not None and vtl > 5:
         add("VOLUME_SPIKE", "medium", "Volume far exceeds liquidity",
             "24h volume is more than 5x token-side liquidity; churn or wash-trading pattern.",
-            f"volume/liquidity={vtl:.2f}")
+            f"volume/liquidity={vtl:.2f}{vtl_src}")
     elif vtl is not None and vtl < 0.02:
         add("VOLUME_DEAD", "low", "Very low trading activity",
             "24h volume is under 2% of liquidity; interest appears minimal.",
-            f"volume/liquidity={vtl:.4f}")
+            f"volume/liquidity={vtl:.4f}{vtl_src}")
 
     fdv_ratio = metrics.get("fdv_to_mcap")
     if fdv_ratio is not None and fdv_ratio > 5:
         add("FDV_HIGH", "high", "FDV far above market cap",
             "Fully diluted value is over 5x market cap; large future unlock overhang.",
-            f"fdv/mcap={fdv_ratio:.2f}")
+            f"fdv/mcap={fdv_ratio:.2f}{fdv_src}")
     elif fdv_ratio is not None and fdv_ratio > 2:
         add("FDV_ELEVATED", "medium", "FDV elevated vs market cap",
             "Fully diluted value is over 2x market cap; check unlock schedule.",
-            f"fdv/mcap={fdv_ratio:.2f}")
+            f"fdv/mcap={fdv_ratio:.2f}{fdv_src}")
 
     # Judge pool age by the DOMINANT pool, and only when that pool actually
     # matters (>=25% of tracked reserves): a young dust pool next to deep

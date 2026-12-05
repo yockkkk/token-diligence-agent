@@ -277,7 +277,9 @@ def test_cmc_fetch_by_symbol_quotes_by_id(cmc_live):
     assert snap.symbol == "BONK"
     assert snap.mint == BONK_MINT
     assert snap.price_usd.value == pytest.approx(0.00000174)
-    assert snap.extra["resolved_via"] == "GET /v1/cryptocurrency/map"
+    assert snap.extra["resolved_via"] == (
+        "GET https://pro-api.coinmarketcap.com/v1/cryptocurrency/map"
+    )
 
 
 def test_agent_cmc_path_never_uses_geckoterminal_search(monkeypatch, cmc_live):

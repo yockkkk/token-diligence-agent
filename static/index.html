@@ -201,7 +201,15 @@ createApp({
   },
   mounted() {
     const params = new URLSearchParams(window.location.search);
-    if (params.get('provider')) this.provider = params.get('provider');
+    // Normalize provider deep-link aliases to the dropdown's option
+    // values ("coingecko" / "coinmarketcap"); unknown values are
+    // ignored so the select never holds an unmatched value.
+    const providerAliases = {
+      cmc: 'coinmarketcap', coinmarketcap: 'coinmarketcap',
+      cg: 'coingecko', coingecko: 'coingecko', geckoterminal: 'coingecko'
+    };
+    const requested = (params.get('provider') || '').toLowerCase();
+    if (providerAliases[requested]) this.provider = providerAliases[requested];
     if (params.get('q')) { this.query = params.get('q'); this.analyze(); }
   },
   methods: {

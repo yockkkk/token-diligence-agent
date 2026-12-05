@@ -10,6 +10,20 @@ def _v(sourced) -> float | None:
     return sourced.value if sourced else None
 
 
+def source_label(sourced) -> str:
+    """Short provider label for a figure's source string, used to
+    disclose mixed sourcing in derived metrics (e.g. CMC volume over
+    CoinGecko liquidity in CMC mode)."""
+    src = (sourced.source if sourced else "") or ""
+    if "coinmarketcap" in src:
+        return "CoinMarketCap quotes/latest"
+    if "dexscreener" in src:
+        return "DexScreener"
+    if "coingecko" in src or "geckoterminal" in src:
+        return "CoinGecko onchain"
+    return src or "unknown"
+
+
 def pool_age_days(created_at: str | None, now: datetime | None = None) -> float | None:
     if not created_at:
         return None
@@ -105,10 +119,21 @@ def compute_metrics(snap: TokenSnapshot, onchain: OnchainSnapshot) -> dict:
         newest_pool_days = min(ages)
 
     # Volume/liquidity uses the token-level pair (token 24h volume over
-    # token-side total reserve): both are CoinGecko token aggregates, so
-    # the ratio stays comparable across tokens. Pool-reserve sums are
-    # distorted by quote-side stock pools and are only used for shares.
+    # token-side total reserve). In CoinGecko mode both are CoinGecko
+    # token aggregates; in CMC mode the volume is the CoinMarketCap
+    # quotes figure over CoinGecko onchain liquidity — a deliberate
+    # mixed-source ratio, disclosed via figure_sources so the memo
+    # never implies a single provider served both sides. Pool-reserve
+    # sums are distorted by quote-side stock pools and are only used
+    # for shares.
+    figure_sources = {
+        "volume_24h": source_label(snap.volume_24h_usd),
+        "liquidity": source_label(snap.total_liquidity_usd),
+        "fdv": source_label(snap.fdv_usd),
+        "market_cap": source_label(snap.market_cap_usd),
+    }
     return {
+        "figure_sources": figure_sources,
         "volume_to_liquidity": round(volume / liquidity, 4)
         if volume and liquidity
         else None,

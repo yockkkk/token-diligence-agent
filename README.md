@@ -145,6 +145,26 @@ With `CMC_API_KEY` set, the CoinMarketCap provider calls:
 - `GET /v1/cryptocurrency/listings/latest` — rank context (available in
   the provider layer).
 
+**Figure sourcing in CMC mode** is split by what each API actually
+provides, and every figure's source string names its real endpoint:
+
+| Memo figure | Source in CMC mode |
+|---|---|
+| Price, market cap, FDV, 24h volume, 24h/7d % change, circulating/total supply | CMC `quotes/latest` (fetched by CMC id) |
+| Description, tags, rank | CMC `info` + `quotes/latest` |
+| Total liquidity (DEX reserve), pool list/structure | CoinGecko onchain (CMC does not expose DEX pool reserves) |
+| Holder concentration, mint/freeze authorities, onchain supply cross-check | Solana JSON-RPC |
+
+Derived ratios disclose mixed sourcing: volume/liquidity divides the
+CMC 24h volume by CoinGecko onchain liquidity, and the metric's
+`figure_sources` plus the risk-flag evidence name both sides. The memo
+attribution credits CoinMarketCap for market data, CoinGecko /
+GeckoTerminal for pool data, and Solana RPC for onchain data. Provider
+aliases are normalized on the API and in UI deep links: `cmc` and
+`coinmarketcap` select CMC mode, `cg` and `coingecko` select CoinGecko
+mode, and unknown values default to CoinGecko with a disclosed step
+note — so `/?q=BONK&provider=cmc` runs a CMC-sourced analysis.
+
 Pool structure is enriched from CoinGecko onchain data in CMC mode
 (CMC does not expose DEX pool reserves), and holder concentration still
 comes from Solana RPC. Without a key the CMC provider runs in **SAMPLE

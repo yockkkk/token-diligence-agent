@@ -24,6 +24,35 @@ from .solana_rpc import SolanaRPC
 
 BASE58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
+# Provider aliases accepted by the API and the UI deep links. The UI
+# dropdown sends the canonical values; "cmc"/"cg" are accepted so API
+# calls and shared URLs like ?provider=cmc select the intended mode
+# instead of silently falling through to CoinGecko.
+PROVIDER_ALIASES = {
+    "coinmarketcap": "coinmarketcap",
+    "cmc": "coinmarketcap",
+    "coingecko": "coingecko",
+    "cg": "coingecko",
+    "geckoterminal": "coingecko",
+}
+
+
+def normalize_provider(provider_name: str) -> tuple[str, str | None]:
+    """Map a requested provider name to its canonical mode.
+
+    Returns (canonical, note). The note discloses any alias mapping or
+    fallback so the step stream never hides which data source ran.
+    Unknown names default to CoinGecko with a disclosed note."""
+    raw = (provider_name or "").strip().lower()
+    canonical = PROVIDER_ALIASES.get(raw)
+    if canonical is None:
+        return "coingecko", (
+            f"Unknown provider '{provider_name}'; defaulting to CoinGecko mode"
+        )
+    if raw != canonical:
+        return canonical, f"Provider '{raw}' interpreted as {canonical} mode"
+    return canonical, None
+
 
 def fmt_usd(v: float | None) -> str:
     if v is None:
@@ -66,6 +95,11 @@ def sourced_rows(snap: TokenSnapshot, onchain: OnchainSnapshot) -> list[dict]:
     push("24h volume", snap.volume_24h_usd)
     push("24h price change", snap.price_change_24h_pct, fmt_pct)
     push("7d price change", snap.price_change_7d_pct, fmt_pct)
+    # Circulating supply is a CMC quotes figure; CoinGecko onchain does
+    # not report it, so the row only appears when a value exists.
+    if snap.circulating_supply is not None and snap.circulating_supply.value is not None:
+        push("Circulating supply", snap.circulating_supply,
+             lambda v: "n/a" if v is None else f"{v:,.0f}")
     push("Total supply", snap.total_supply, lambda v: "n/a" if v is None else f"{v:,.0f}")
     push("Onchain supply (RPC)", onchain.supply, lambda v: "n/a" if v is None else f"{v:,.0f}")
     return rows
@@ -75,7 +109,16 @@ def _attribution(snap: TokenSnapshot) -> str:
     if snap.provider == "coingecko":
         text = "Market data by CoinGecko / GeckoTerminal. Onchain data via Solana JSON-RPC."
     else:
-        text = "Market data by CoinMarketCap. Onchain data via Solana JSON-RPC."
+        # CMC mode sourcing split: market figures (price, market cap,
+        # FDV, volume, changes, supplies) come from CoinMarketCap
+        # quotes/latest; DEX liquidity/pool structure comes from
+        # CoinGecko onchain (CMC does not expose pool reserves);
+        # holder concentration and authorities come from Solana RPC.
+        text = (
+            "Market data by CoinMarketCap. DEX pool/liquidity data by "
+            "CoinGecko / GeckoTerminal. Onchain holder and authority "
+            "data via Solana JSON-RPC."
+        )
     sources = " ".join(p.source for p in snap.pools)
     if "dexscreener" in sources or "DexScreener" in str(
         snap.extra.get("served_by", "")
@@ -133,6 +176,12 @@ def build_memo(
             "mint": snap.mint or onchain.mint,
             "provider": snap.provider,
             "sample": snap.sample,
+            # CMC info fields (empty in CoinGecko mode): description,
+            # tags and rank come from cryptocurrency/info + quotes.
+            "description": snap.extra.get("description", ""),
+            "tags": snap.extra.get("tags", []),
+            "cmc_rank": snap.extra.get("cmc_rank"),
+            "info_source": snap.extra.get("info_source", ""),
         },
         "generated_at": utcnow_iso(),
         "risk": {"score": score, "grade": grade, "flags": [f.as_dict() for f in flags]},
@@ -255,7 +304,10 @@ async def maybe_llm_narrative(memo: dict) -> str | None:
 async def run_analysis(query: str, provider_name: str) -> AsyncIterator[dict]:
     """Yield progress events, then a final memo event."""
     query = query.strip()
+    provider_name, provider_note = normalize_provider(provider_name)
     yield {"type": "step", "step": "resolve", "message": f"Resolving '{query}'"}
+    if provider_note:
+        yield {"type": "step", "step": "resolve", "message": provider_note}
 
     cg = CoinGeckoProvider()
     mint: str | None = query if BASE58_RE.match(query) else None
@@ -394,7 +446,7 @@ async def run_analysis(query: str, provider_name: str) -> AsyncIterator[dict]:
                             "holder_count": None,
                             "coingecko_coin_id": None,
                             "gt_score": None,
-                            "source": "GET /v1/cryptocurrency/map (CoinMarketCap)",
+                            "source": "GET https://pro-api.coinmarketcap.com/v1/cryptocurrency/map",
                         }
                         info = await cg.fetch_token_info(cmc_mint)
                         for ev in drain_notes(cg, "cg"):
