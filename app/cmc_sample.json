@@ -1,0 +1,59 @@
+{
+  "_comment": "Recorded-shape CMC sample payloads for offline development. Values mirror the GeckoTerminal USDC fixture recorded 2026-12-05. Replace with live calls by setting CMC_API_KEY.",
+  "quotes": {
+    "status": {
+      "error_code": 0,
+      "error_message": null
+    },
+    "data": {
+      "USDC": {
+        "id": 3408,
+        "name": "USD Coin",
+        "symbol": "USDC",
+        "cmc_rank": 7,
+        "num_market_pairs": 1200,
+        "circulating_supply": 8103475748.16651,
+        "total_supply": 8103475748.16651,
+        "platform": {
+          "name": "Solana",
+          "token_address": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+        },
+        "quote": {
+          "USD": {
+            "price": 0.9964780873,
+            "volume_24h": 1174313951.65052,
+            "percent_change_24h": 0.01,
+            "percent_change_7d": -0.02,
+            "market_cap": 68615797670.0933,
+            "fully_diluted_market_cap": 8074936014.38802,
+            "last_updated": "2026-12-05T05:00:00.000Z"
+          }
+        }
+      },
+      "SOL": {
+        "id": 5426,
+        "name": "Solana",
+        "symbol": "SOL",
+        "cmc_rank": 5,
+        "num_market_pairs": 900,
+        "circulating_supply": 540000000,
+        "total_supply": 590000000,
+        "platform": {
+          "name": "Solana",
+          "token_address": "So11111111111111111111111111111111111111112"
+        },
+        "quote": {
+          "USD": {
+            "price": 210.5,
+            "volume_24h": 2800000000,
+            "percent_change_24h": 2.4,
+            "percent_change_7d": -3.1,
+            "market_cap": 113670000000,
+            "fully_diluted_market_cap": 124195000000,
+            "last_updated": "2026-12-05T05:00:00.000Z"
+          }
+        }
+      }
+    }
+  }
+}

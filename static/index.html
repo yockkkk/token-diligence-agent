@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Token Diligence Agent</title>
+<script src="/static/vendor/vue.global.prod.js"></script>
+<style>
+  :root { --bg:#0b1020; --card:#141a30; --line:#263056; --text:#e8ecf8; --muted:#9aa6c7;
+          --accent:#7c5cff; --ok:#2ecc71; --warn:#f1c40f; --bad:#e74c3c; --orange:#e67e22; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--text); }
+  header { display:flex; justify-content:space-between; align-items:center; padding:18px 28px;
+           border-bottom:1px solid var(--line); }
+  h1 { font-size:20px; margin:0; } h1 span { color: var(--accent); }
+  .sub { color: var(--muted); font-size:13px; margin-top:4px; }
+  main { max-width: 1080px; margin: 0 auto; padding: 24px 20px 60px; }
+  .panel { background: var(--card); border:1px solid var(--line); border-radius:14px; padding:20px; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; }
+  input[type=text] { flex:1; min-width:260px; background:#0d1328; border:1px solid var(--line);
+    color:var(--text); border-radius:10px; padding:12px 14px; font-size:15px; }
+  select, button { background:#0d1328; border:1px solid var(--line); color:var(--text);
+    border-radius:10px; padding:12px 14px; font-size:14px; cursor:pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color:#fff; font-weight:600; }
+  button:disabled { opacity:.5; cursor:default; }
+  .examples { margin-top:10px; font-size:13px; color:var(--muted); }
+  .examples a { color:#a78bfa; cursor:pointer; margin-right:12px; text-decoration:none; }
+  .steps { margin-top:16px; font-size:14px; }
+  .steps li { margin:6px 0; color:var(--muted); }
+  .steps li.done { color:var(--ok); }
+  .badge { display:inline-block; padding:3px 10px; border-radius:999px; font-size:12px; font-weight:700; }
+  .b-critical,.b-high { background:rgba(231,76,60,.18); color:#ff8a7a; border:1px solid var(--bad); }
+  .b-medium { background:rgba(230,126,34,.15); color:#ffb27a; border:1px solid var(--orange); }
+  .b-low { background:rgba(241,196,15,.12); color:#ffe27a; border:1px solid var(--warn); }
+  .b-info { background:rgba(154,166,199,.12); color:var(--muted); border:1px solid var(--line); }
+  .b-sample { background:rgba(241,196,15,.18); color:#ffe27a; border:1px solid var(--warn); }
+  .grade { font-size:26px; font-weight:800; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fit,minmax(240px,1fr)); gap:14px; margin-top:16px; }
+  .fig { background:#0d1328; border:1px solid var(--line); border-radius:12px; padding:14px; }
+  .fig .label { color:var(--muted); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  .fig .value { font-size:22px; font-weight:700; margin:4px 0; }
+  .fig .src { color:#6f7ca3; font-size:11px; word-break:break-all; }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin-top:10px; }
+  th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+  .flag { border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin-top:10px; background:#0d1328; }
+  .flag .evidence { color:#6f7ca3; font-size:12px; margin-top:4px; font-family:ui-monospace,monospace; }
+  .narrative { line-height:1.65; font-size:15px; }
+  footer { color:#6f7ca3; font-size:12px; text-align:center; padding:24px; border-top:1px solid var(--line); }
+  .wallet { font-family:ui-monospace,monospace; font-size:13px; }
+  .err { color:#ff8a7a; margin-top:12px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div>
+      <h1>Token <span>Diligence</span> Agent</h1>
+      <div class="sub">Solana token due-diligence memos with sourced figures &mdash; CoinGecko onchain data + Solana RPC</div>
+    </div>
+    <div>
+      <button v-if="!wallet" @click="connectWallet">Connect Phantom (read-only)</button>
+      <span v-else class="wallet">Wallet: {{ shortAddr(wallet) }}</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="panel">
+      <div class="row">
+        <input type="text" v-model="query" placeholder="Solana mint address or symbol, e.g. EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v or BONK"
+               @keyup.enter="analyze" />
+        <select v-model="provider">
+          <option value="coingecko">CoinGecko (onchain)</option>
+          <option value="coinmarketcap">CoinMarketCap</option>
+        </select>
+        <button class="primary" :disabled="running || !query" @click="analyze">
+          {{ running ? 'Analyzing...' : 'Run diligence' }}
+        </button>
+      </div>
+      <div class="examples">
+        Try:
+        <a @click="setQ('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v')">USDC mint</a>
+        <a @click="setQ('BONK')">BONK</a>
+        <a @click="setQ('JUP')">JUP</a>
+      </div>
+      <ul class="steps" v-if="steps.length">
+        <li v-for="(s,i) in steps" :key="i" :class="{done: i < steps.length-1 || memo}">&#10003; {{ s }}</li>
+      </ul>
+      <div class="err" v-if="error">{{ error }}</div>
+    </section>
+
+    <section class="panel" v-if="memo" style="margin-top:18px">
+      <div class="row" style="justify-content:space-between; align-items:center">
+        <div>
+          <div style="font-size:22px; font-weight:800">{{ memo.token.name }} ({{ memo.token.symbol }})</div>
+          <div class="wallet" style="color:var(--muted)">{{ memo.token.mint }}</div>
+          <div style="margin-top:6px">
+            <span class="badge b-info">Provider: {{ memo.token.provider }}</span>
+            <span class="badge b-sample" v-if="memo.token.sample">SAMPLE DATA (set CMC_API_KEY for live)</span>
+          </div>
+        </div>
+        <div style="text-align:right">
+          <div class="grade">{{ memo.risk.grade }}</div>
+          <div style="color:var(--muted)">Risk score {{ memo.risk.score }}/100</div>
+        </div>
+      </div>
+
+      <p class="narrative">{{ memo.narrative }}</p>
+      <div style="color:#6f7ca3; font-size:12px">Narrative: {{ memo.narrative_source }} &middot; Generated {{ memo.generated_at }}</div>
+
+      <h3>Sourced figures</h3>
+      <div class="grid">
+        <div class="fig" v-for="f in memo.figures" :key="f.label">
+          <div class="label">{{ f.label }}</div>
+          <div class="value">{{ f.display }}</div>
+          <div class="src">Source: {{ f.source }}<br/>{{ f.fetched_at }}</div>
+        </div>
+      </div>
+
+      <h3>Risk flags</h3>
+      <div class="flag" v-for="f in memo.risk.flags" :key="f.code">
+        <span class="badge" :class="'b-'+f.severity">{{ f.severity.toUpperCase() }}</span>
+        <strong style="margin-left:8px">{{ f.title }}</strong>
+        <div style="margin-top:4px">{{ f.detail }}</div>
+        <div class="evidence">Evidence: {{ f.evidence }}</div>
+      </div>
+      <div v-if="!memo.risk.flags.length" style="color:var(--muted)">No risk flags triggered.</div>
+
+      <h3>Liquidity pools (top)</h3>
+      <table v-if="memo.pools.length">
+        <tr><th>Pool</th><th>DEX</th><th>Reserve</th><th>24h volume</th><th>24h change</th><th>Created</th></tr>
+        <tr v-for="p in memo.pools" :key="p.address">
+          <td>{{ p.name }}</td><td>{{ p.dex }}</td>
+          <td>{{ money(p.reserve_usd) }}</td><td>{{ money(p.volume_24h_usd) }}</td>
+          <td>{{ pct(p.price_change_24h_pct) }}</td><td>{{ (p.created_at||'').slice(0,10) }}</td>
+        </tr>
+      </table>
+      <div v-else style="color:var(--muted)">No pool data from this provider.</div>
+
+      <h3>Holder concentration (Solana RPC)</h3>
+      <div v-if="memo.holders.top.length">
+        <div style="font-size:14px; margin-bottom:8px">
+          Top-1 {{ memo.metrics.concentration.top1_pct }}% ·
+          Top-5 {{ memo.metrics.concentration.top5_pct }}% ·
+          Top-10 {{ memo.metrics.concentration.top10_pct }}% ·
+          HHI {{ memo.metrics.concentration.hhi }}
+        </div>
+        <table>
+          <tr><th>#</th><th>Token account</th><th>% of supply</th></tr>
+          <tr v-for="(h,i) in memo.holders.top" :key="h.address">
+            <td>{{ i+1 }}</td><td class="wallet">{{ h.address }}</td><td>{{ h.pct_of_supply.toFixed(2) }}%</td>
+          </tr>
+        </table>
+        <div style="color:#6f7ca3; font-size:12px; margin-top:6px">Source: {{ memo.holders.source }}</div>
+      </div>
+      <div v-else style="color:var(--muted)">
+        {{ memo.holders.error || 'Holder data unavailable.' }}
+        <div v-if="memo.holders.rpc_attempts && memo.holders.rpc_attempts.length" style="font-size:12px; margin-top:4px">
+          RPC attempts this run: {{ memo.holders.rpc_attempts.length }} (full log in memo JSON).
+        </div>
+      </div>
+
+      <h3>Mint authorities</h3>
+      <div style="font-size:14px">
+        Mint authority: <span class="wallet">{{ memo.authorities.mint_authority || 'renounced / none' }}</span><br/>
+        Freeze authority: <span class="wallet">{{ memo.authorities.freeze_authority || 'none' }}</span>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    Data provided by CoinGecko / GeckoTerminal and CoinMarketCap; onchain reads via Solana JSON-RPC.
+    Wallet connection is read-only (address only, no signing). Not financial advice.
+  </footer>
+</div>
+
+<script>
+const { createApp } = Vue;
+createApp({
+  data() {
+    return { query: '', provider: 'coingecko', running: false, steps: [], memo: null, error: '', wallet: '' };
+  },
+  mounted() {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('provider')) this.provider = params.get('provider');
+    if (params.get('q')) { this.query = params.get('q'); this.analyze(); }
+  },
+  methods: {
+    setQ(q) { this.query = q; this.analyze(); },
+    shortAddr(a) { return a.slice(0,4) + '...' + a.slice(-4); },
+    money(v) { if (v==null) return 'n/a'; if (Math.abs(v)>=1e9) return '$'+(v/1e9).toFixed(2)+'B';
+      if (Math.abs(v)>=1e6) return '$'+(v/1e6).toFixed(2)+'M'; if (Math.abs(v)>=1e3) return '$'+(v/1e3).toFixed(1)+'K';
+      return '$'+Number(v).toFixed(2); },
+    pct(v) { return v==null ? 'n/a' : (v>=0?'+':'') + v.toFixed(2) + '%'; },
+    async connectWallet() {
+      const provider = window.solana;
+      if (!provider || !provider.isPhantom) { alert('Phantom wallet not found. Install Phantom to connect (read-only).'); return; }
+      try {
+        const resp = await provider.connect({ onlyIfTrusted: false });
+        this.wallet = resp.publicKey.toString();
+      } catch (e) { alert('Wallet connection cancelled.'); }
+    },
+    analyze() {
+      if (!this.query) return;
+      this.running = true; this.steps = []; this.memo = null; this.error = '';
+      const url = `/api/analyze/stream?q=${encodeURIComponent(this.query)}&provider=${this.provider}`;
+      const es = new EventSource(url);
+      es.onmessage = (ev) => {
+        const data = JSON.parse(ev.data);
+        if (data.type === 'step') this.steps.push(data.message);
+        else if (data.type === 'memo') { this.memo = data.memo; this.running = false; es.close(); }
+        else if (data.type === 'error') { this.error = data.message; this.running = false; es.close(); }
+      };
+      es.onerror = () => { if (this.running) { this.error = 'Connection lost.'; this.running = false; } es.close(); };
+    }
+  }
+}).mount('#app');
+</script>
+</body>
+</html>
