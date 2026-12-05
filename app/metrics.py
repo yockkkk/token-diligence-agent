@@ -21,23 +21,59 @@ def pool_age_days(created_at: str | None, now: datetime | None = None) -> float 
     return round((now - created).total_seconds() / 86400, 2)
 
 
-def concentration(holders, supply_ui: float | None) -> dict:
-    """Top-holder shares and Herfindahl index over the largest accounts."""
-    if not holders or not supply_ui:
+BUCKET_UNAVAILABLE_REASON = (
+    "CoinGecko token info reports aggregate holder-distribution "
+    "buckets only; per-holder balances require Solana RPC "
+    "getTokenLargestAccounts, which was unavailable"
+)
+
+
+def concentration(holders, supply_ui: float | None, buckets=None) -> dict:
+    """Top-holder shares and Herfindahl index over the largest accounts.
+
+    With per-account RPC data every field is computed directly. With
+    CoinGecko bucket data (RPC unavailable) only the top-10 share and
+    total holder count exist; top-1/top-5/HHI stay None and carry an
+    explicit unavailable reason instead of fabricated values."""
+    if holders and supply_ui:
+        pcts = sorted((h.pct_of_supply for h in holders), reverse=True)
+        return {
+            "top1_pct": round(pcts[0], 2) if pcts else None,
+            "top5_pct": round(sum(pcts[:5]), 2),
+            "top10_pct": round(sum(pcts[:10]), 2),
+            "hhi": round(sum((p / 100) ** 2 for p in pcts), 4),
+            "holder_count_returned": len(pcts),
+            "holder_count": None,
+            "buckets_pct": {},
+            "source_kind": "rpc_accounts",
+            "unavailable_reasons": {},
+        }
+    if buckets is not None and buckets.top10_pct is not None:
         return {
             "top1_pct": None,
             "top5_pct": None,
-            "top10_pct": None,
+            "top10_pct": round(buckets.top10_pct, 2),
             "hhi": None,
             "holder_count_returned": 0,
+            "holder_count": buckets.holder_count,
+            "buckets_pct": dict(buckets.buckets_pct),
+            "source_kind": "coingecko_buckets",
+            "unavailable_reasons": {
+                "top1_pct": BUCKET_UNAVAILABLE_REASON,
+                "top5_pct": BUCKET_UNAVAILABLE_REASON,
+                "hhi": BUCKET_UNAVAILABLE_REASON,
+            },
         }
-    pcts = sorted((h.pct_of_supply for h in holders), reverse=True)
     return {
-        "top1_pct": round(pcts[0], 2) if pcts else None,
-        "top5_pct": round(sum(pcts[:5]), 2),
-        "top10_pct": round(sum(pcts[:10]), 2),
-        "hhi": round(sum((p / 100) ** 2 for p in pcts), 4),
-        "holder_count_returned": len(pcts),
+        "top1_pct": None,
+        "top5_pct": None,
+        "top10_pct": None,
+        "hhi": None,
+        "holder_count_returned": 0,
+        "holder_count": None,
+        "buckets_pct": {},
+        "source_kind": "unavailable",
+        "unavailable_reasons": {},
     }
 
 
@@ -86,5 +122,7 @@ def compute_metrics(snap: TokenSnapshot, onchain: OnchainSnapshot) -> dict:
         "pool_count": len(pools),
         "oldest_pool_age_days": oldest_pool_days,
         "newest_pool_age_days": newest_pool_days,
-        "concentration": concentration(onchain.holders, supply_ui),
+        "concentration": concentration(
+            onchain.holders, supply_ui, onchain.holder_buckets
+        ),
     }

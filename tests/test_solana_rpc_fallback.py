@@ -1,6 +1,7 @@
 """Solana RPC multi-endpoint fallback: retry, backoff, sticky, degrade."""
 import asyncio
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -165,19 +166,71 @@ def test_rpc_error_rate_limit_code_is_retryable():
     assert sleeps  # backed off once
 
 
-def test_cg_holders_fallback_when_rpc_fails():
+CG_INFO_BONK = json.loads(
+    (Path(__file__).parent / "fixtures" / "cg_token_info_bonk.json").read_text(encoding="utf-8")
+)
+
+
+def test_cg_token_info_fallback_when_rpc_fails():
     def handler(request):
         url = str(request.url)
         if "pro-api.coingecko.com" in url:
             assert request.headers.get("x-cg-pro-api-key") == "test-key"
+            assert url.endswith(f"/tokens/{BONK}/info")  # /holders is dead (404)
+            return httpx.Response(200, json=CG_INFO_BONK)
+        if method_of(request) == "getTokenLargestAccounts":
+            return httpx.Response(429, text="limited")
+        return httpx.Response(200, json=ok_for(method_of(request)))
+
+    rpc, _ = make_rpc(handler, cg_api_key="test-key")
+    snap = asyncio.run(rpc.fetch(BONK))
+    # Bucket data must never be dressed up as per-holder rows.
+    assert snap.holders == []
+    buckets = snap.holder_buckets
+    assert buckets is not None
+    assert buckets.top10_pct == 40.7622
+    assert buckets.holder_count == 912345
+    assert buckets.buckets_pct["11_20"] == 9.8518
+    assert buckets.buckets_pct["rest"] == 38.0006
+    assert "CoinGecko Onchain API token info" in snap.holders_source
+    assert snap.holders_error == ""
+    assert any("CoinGecko token info holders: ok" in a for a in snap.rpc_attempts)
+
+
+def test_parse_cg_holder_buckets_bonk_fixture():
+    rpc, _ = make_rpc(lambda r: httpx.Response(200, json={}))
+    buckets = rpc.parse_cg_holder_buckets(CG_INFO_BONK)
+    assert buckets is not None
+    assert buckets.holder_count == 912345
+    assert buckets.top10_pct == 40.7622
+    assert buckets.buckets_pct == {
+        "top_10": 40.7622,
+        "11_20": 9.8518,
+        "21_40": 11.3854,
+        "rest": 38.0006,
+    }
+    assert buckets.last_updated == "2026-12-05T00:00:00Z"
+
+
+def test_parse_cg_holder_buckets_missing_block():
+    rpc, _ = make_rpc(lambda r: httpx.Response(200, json={}))
+    assert rpc.parse_cg_holder_buckets({}) is None
+    assert rpc.parse_cg_holder_buckets({"data": {"attributes": {}}}) is None
+    # Holders block present but no distribution: parse survives, top10 None.
+    partial = rpc.parse_cg_holder_buckets(
+        {"data": {"attributes": {"holders": {"count": "42"}}}}
+    )
+    assert partial is not None
+    assert partial.holder_count == 42
+    assert partial.top10_pct is None
+
+
+def test_cg_fallback_missing_holders_block_degrades():
+    def handler(request):
+        url = str(request.url)
+        if "pro-api.coingecko.com" in url:
             return httpx.Response(
-                200,
-                json={
-                    "data": [
-                        {"id": "x", "attributes": {"address": "CgHolder11111111111111111111111111111", "balance": 4.0, "percentage": 40.0}},
-                        {"id": "y", "attributes": {"address": "CgHolder22222222222222222222222222222", "balance": 1.0}},
-                    ]
-                },
+                200, json={"data": {"attributes": {"name": "Bonk"}}}
             )
         if method_of(request) == "getTokenLargestAccounts":
             return httpx.Response(429, text="limited")
@@ -185,23 +238,10 @@ def test_cg_holders_fallback_when_rpc_fails():
 
     rpc, _ = make_rpc(handler, cg_api_key="test-key")
     snap = asyncio.run(rpc.fetch(BONK))
-    assert len(snap.holders) == 2
-    assert snap.holders[0].pct_of_supply == 40.0
-    assert snap.holders[1].pct_of_supply == 10.0  # derived from supply
-    assert "CoinGecko" in snap.holders_source
-    assert snap.holders_error == ""
-
-
-def test_parse_cg_holders_sorts_and_caps():
-    rpc, _ = make_rpc(lambda r: httpx.Response(200, json={}))
-    payload = {
-        "data": [
-            {"attributes": {"address": f"H{i}", "percentage": float(i)}} for i in range(30)
-        ]
-    }
-    holders = rpc.parse_cg_holders(payload, 100.0)
-    assert len(holders) == 20
-    assert holders[0].pct_of_supply == 29.0
+    assert snap.holders == []
+    assert snap.holder_buckets is None
+    assert "no holder distribution" in snap.holders_error
+    assert "SOLANA_RPC_URL" in snap.holders_error
 
 
 def test_call_raises_after_chain_exhausted():

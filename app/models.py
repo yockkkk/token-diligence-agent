@@ -71,6 +71,20 @@ class HolderInfo:
 
 
 @dataclass
+class HolderBuckets:
+    """Aggregate holder distribution from the CoinGecko token-info
+    endpoint: bucket shares (top 10, 11-20, 21-40, rest) and a total
+    holder count. This is NOT per-holder data — no individual balances
+    or addresses exist at this granularity, so top-1/top-5/HHI cannot
+    be derived from it."""
+
+    holder_count: int | None
+    top10_pct: float | None
+    buckets_pct: dict[str, float] = field(default_factory=dict)
+    last_updated: str | None = None
+
+
+@dataclass
 class OnchainSnapshot:
     mint: str
     rpc_url: str
@@ -79,6 +93,9 @@ class OnchainSnapshot:
     mint_authority: str | None = None
     freeze_authority: str | None = None
     holders: list[HolderInfo] = field(default_factory=list)
+    # CoinGecko bucket distribution, set only when the RPC
+    # largest-accounts path failed and the token-info fallback served.
+    holder_buckets: HolderBuckets | None = None
     holders_source: str = ""
     holders_error: str = ""
     # Endpoint that served the holder data ("" when unavailable) and a

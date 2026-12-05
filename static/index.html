@@ -138,7 +138,7 @@
       </table>
       <div v-else style="color:var(--muted)">No pool data from this provider.</div>
 
-      <h3>Holder concentration (Solana RPC)</h3>
+      <h3>Holder concentration</h3>
       <div v-if="memo.holders.top.length">
         <div style="font-size:14px; margin-bottom:8px">
           Top-1 {{ memo.metrics.concentration.top1_pct }}% ·
@@ -152,6 +152,24 @@
             <td>{{ i+1 }}</td><td class="wallet">{{ h.address }}</td><td>{{ h.pct_of_supply.toFixed(2) }}%</td>
           </tr>
         </table>
+        <div style="color:#6f7ca3; font-size:12px; margin-top:6px">Source: {{ memo.holders.source }}</div>
+      </div>
+      <div v-else-if="memo.holders.buckets">
+        <div style="font-size:14px; margin-bottom:8px">
+          Top-10 {{ memo.metrics.concentration.top10_pct }}%
+          <span v-if="memo.holders.buckets.holder_count">· {{ memo.holders.buckets.holder_count.toLocaleString() }} holders total</span>
+        </div>
+        <table>
+          <tr><th>Holder bucket</th><th>% of supply</th></tr>
+          <tr v-for="(v,k) in memo.holders.buckets.buckets_pct" :key="k">
+            <td>{{ bucketLabel(k) }}</td><td>{{ v.toFixed(2) }}%</td>
+          </tr>
+        </table>
+        <div style="color:#6f7ca3; font-size:12px; margin-top:6px">
+          Aggregate distribution buckets only — Top-1, Top-5 and HHI are unavailable
+          ({{ memo.holders.unavailable.top1_pct }}).
+          <span v-if="memo.holders.buckets.last_updated">Distribution updated {{ memo.holders.buckets.last_updated.slice(0,10) }}.</span>
+        </div>
         <div style="color:#6f7ca3; font-size:12px; margin-top:6px">Source: {{ memo.holders.source }}</div>
       </div>
       <div v-else style="color:var(--muted)">
@@ -193,6 +211,9 @@ createApp({
       if (Math.abs(v)>=1e6) return '$'+(v/1e6).toFixed(2)+'M'; if (Math.abs(v)>=1e3) return '$'+(v/1e3).toFixed(1)+'K';
       return '$'+Number(v).toFixed(2); },
     pct(v) { return v==null ? 'n/a' : (v>=0?'+':'') + v.toFixed(2) + '%'; },
+    bucketLabel(k) {
+      return ({ top_10: 'Top 10', '11_20': 'Holders 11–20', '21_40': 'Holders 21–40', rest: 'All other holders' })[k] || k;
+    },
     async connectWallet() {
       const provider = window.solana;
       if (!provider || !provider.isPhantom) { alert('Phantom wallet not found. Install Phantom to connect (read-only).'); return; }

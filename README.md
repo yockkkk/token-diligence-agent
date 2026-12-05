@@ -60,6 +60,9 @@ Endpoints called (Solana network):
   reserves, volumes, price changes, creation timestamps (2 pages).
 - `GET /search/pools?query={symbol}&network=solana` — symbol → mint
   resolution (exact base-symbol matches rank first).
+- `GET /networks/solana/tokens/{address}/info` — holder distribution
+  fallback (aggregate buckets: top-10 share, holder count) used only
+  when Solana RPC largest-accounts data is unavailable.
 
 Modes: without a key the agent uses the public GeckoTerminal endpoints
 (real data, rate-limited). With `COINGECKO_API_KEY` set it switches to
@@ -88,9 +91,12 @@ in the UI footer and in every memo.
     skipped meanwhile. Every attempt is logged into the memo
     (`holders.rpc_attempts`) and the serving endpoint is named in the
     holder source string. If every RPC endpoint fails and
-    `COINGECKO_API_KEY` is set, the CoinGecko Onchain token-holders
-    endpoint is tried as a final fallback. Point `SOLANA_RPC_URL` at
-    a dedicated RPC (e.g. a free Helius key) for the most reliable
+    `COINGECKO_API_KEY` is set, the CoinGecko Onchain token-info
+    endpoint is tried as a final fallback: it reports an aggregate
+    holder distribution (top-10 share, holder count), so the memo
+    shows bucket data and marks top-1/top-5/HHI unavailable rather
+    than inventing per-holder rows. Point `SOLANA_RPC_URL` at a
+    dedicated RPC (e.g. a free Helius key) for the most reliable
     holder data.
 - **Wallet connection**: the UI connects Phantom read-only and displays
   the address. No signing, no transactions, no funds are ever touched.
@@ -202,8 +208,9 @@ Regenerate after UI changes by running the server and capturing the page.
   (HTTP 429 / method blocks). The client retries across a 13-endpoint
   fallback chain with backoff, per-endpoint cooldown, and extra
   passes over rate-limited endpoints (shared quotas reset in
-  windows), then tries the CoinGecko Onchain holders endpoint when a
-  CoinGecko key is set. Measured 2026-12-05 from a datacenter egress:
+  windows), then tries the CoinGecko Onchain token-info endpoint
+  (holder distribution buckets) when a CoinGecko key is set.
+  Measured 2026-12-05 from a datacenter egress:
   the chain served real BONK holder data via the Alchemy demo
   endpoint (Top-10 40.75%, HHI 0.0279; see
   `screenshots/03-bonk-memo.png`), while other runs in the same window

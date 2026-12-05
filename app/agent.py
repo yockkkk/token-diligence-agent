@@ -76,11 +76,22 @@ def build_memo(
 ) -> dict:
     conc = metrics.get("concentration") or {}
     top10 = conc.get("top10_pct")
-    conc_text = (
-        f"Top-10 holder concentration is {top10}%."
-        if top10 is not None
-        else "Holder concentration is unavailable from the RPC right now (see holder section)."
-    )
+    if top10 is not None and conc.get("source_kind") == "coingecko_buckets":
+        count_text = (
+            f" across {conc['holder_count']:,} holders"
+            if conc.get("holder_count")
+            else ""
+        )
+        conc_text = (
+            f"Top-10 holder concentration is {top10}%{count_text} "
+            "(CoinGecko distribution buckets; per-holder detail unavailable)."
+        )
+    elif top10 is not None:
+        conc_text = f"Top-10 holder concentration is {top10}%."
+    else:
+        conc_text = (
+            "Holder concentration is unavailable right now (see holder section)."
+        )
     narrative = (
         f"{snap.name} ({snap.symbol}) trades at {fmt_usd(snap.price_usd.value if snap.price_usd else None)} "
         f"with a market cap of {fmt_usd(snap.market_cap_usd.value if snap.market_cap_usd else None)} and "
@@ -125,6 +136,18 @@ def build_memo(
             "error": onchain.holders_error,
             "endpoint": onchain.holders_endpoint,
             "rpc_attempts": onchain.rpc_attempts,
+            "granularity": conc.get("source_kind", "unavailable"),
+            "buckets": (
+                {
+                    "holder_count": onchain.holder_buckets.holder_count,
+                    "top10_pct": onchain.holder_buckets.top10_pct,
+                    "buckets_pct": onchain.holder_buckets.buckets_pct,
+                    "last_updated": onchain.holder_buckets.last_updated,
+                }
+                if onchain.holder_buckets is not None
+                else None
+            ),
+            "unavailable": conc.get("unavailable_reasons") or {},
             "top": [
                 {"address": h.address, "pct_of_supply": h.pct_of_supply}
                 for h in onchain.holders[:10]

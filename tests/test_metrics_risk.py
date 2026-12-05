@@ -1,7 +1,14 @@
 import json
 from pathlib import Path
 
-from app.models import HolderInfo, OnchainSnapshot, PoolInfo, Sourced, TokenSnapshot
+from app.models import (
+    HolderBuckets,
+    HolderInfo,
+    OnchainSnapshot,
+    PoolInfo,
+    Sourced,
+    TokenSnapshot,
+)
 from app.metrics import compute_metrics, concentration, pool_age_days
 from app.risk import evaluate
 
@@ -111,3 +118,46 @@ def test_risk_mint_authority_flagged():
     onchain.mint_authority = "SomeAuthority1111111111111111111111111111"
     flags, _, _ = evaluate(snap, onchain, compute_metrics(snap, onchain))
     assert "MINT_AUTHORITY" in {f.code for f in flags}
+
+
+def make_bucket_onchain(top10_pct):
+    onchain = make_onchain()
+    onchain.holder_buckets = HolderBuckets(
+        holder_count=912345,
+        top10_pct=top10_pct,
+        buckets_pct={"top_10": top10_pct, "11_20": 9.8518, "21_40": 11.3854, "rest": 38.0006},
+        last_updated="2026-12-05T00:00:00Z",
+    )
+    return onchain
+
+
+def test_bucket_concentration_marks_per_holder_fields_unavailable():
+    conc = concentration([], 8_103_165_436.0, make_bucket_onchain(40.7622).holder_buckets)
+    assert conc["top10_pct"] == 40.76
+    assert conc["holder_count"] == 912345
+    assert conc["source_kind"] == "coingecko_buckets"
+    for field in ("top1_pct", "top5_pct", "hhi"):
+        assert conc[field] is None
+        assert "aggregate holder-distribution buckets" in conc["unavailable_reasons"][field]
+
+
+def test_bucket_top10_40_fires_medium():
+    snap = make_snapshot()
+    onchain = make_bucket_onchain(40.7622)
+    flags, _, _ = evaluate(snap, onchain, compute_metrics(snap, onchain))
+    by_code = {f.code: f for f in flags}
+    assert by_code["HOLDER_ELEVATED"].severity == "medium"
+    assert "40.8%" in by_code["HOLDER_ELEVATED"].evidence
+    assert "distribution_percentage.top_10" in by_code["HOLDER_ELEVATED"].evidence
+    # No per-holder data: whale and unknown rules must stay silent.
+    assert "HOLDER_WHALE" not in by_code
+    assert "HOLDER_UNKNOWN" not in by_code
+
+
+def test_bucket_top10_above_60_fires_high():
+    snap = make_snapshot()
+    onchain = make_bucket_onchain(65.5)
+    flags, _, _ = evaluate(snap, onchain, compute_metrics(snap, onchain))
+    by_code = {f.code: f for f in flags}
+    assert by_code["HOLDER_CONCENTRATED"].severity == "high"
+    assert "HOLDER_ELEVATED" not in by_code

@@ -85,6 +85,13 @@ def evaluate(
     conc = metrics.get("concentration") or {}
     top10 = conc.get("top10_pct")
     top1 = conc.get("top1_pct")
+    # Bucket-mode top-10 comes from CoinGecko's aggregate distribution,
+    # not from summing the ten largest accounts; say so in the evidence.
+    top10_source = (
+        " (CoinGecko token-info distribution_percentage.top_10)"
+        if conc.get("source_kind") == "coingecko_buckets"
+        else ""
+    )
     if top1 is not None and top1 > 30:
         add("HOLDER_WHALE", "critical", "Single holder above 30%",
             "One account holds over 30% of supply (may be an exchange/pool wallet; verify owner).",
@@ -92,11 +99,11 @@ def evaluate(
     if top10 is not None and top10 > 60:
         add("HOLDER_CONCENTRATED", "high", "Top 10 holders above 60%",
             "Supply is highly concentrated; coordinated sells can move price violently.",
-            f"top10={top10:.1f}%")
+            f"top10={top10:.1f}%{top10_source}")
     elif top10 is not None and top10 > 40:
         add("HOLDER_ELEVATED", "medium", "Top 10 holders above 40%",
             "Holder concentration is elevated.",
-            f"top10={top10:.1f}%")
+            f"top10={top10:.1f}%{top10_source}")
     if top10 is None:
         add("HOLDER_UNKNOWN", "info", "Holder concentration unavailable",
             onchain.holders_error or "Largest-accounts data could not be loaded.",

@@ -12,11 +12,15 @@ is tried first next time (sticky), and every attempt is logged on the
 snapshot so the memo can disclose exactly what happened.
 
 If every RPC endpoint fails for holder data and a CoinGecko API key
-is configured, the CoinGecko Onchain token-holders endpoint is tried
-as a final fallback. Otherwise holder concentration degrades
-gracefully and the memo discloses the reason. Point SOLANA_RPC_URL at
-a dedicated RPC (e.g. a free Helius key) for the most reliable
-holder data.
+is configured, the CoinGecko Onchain token-info endpoint is tried as
+a final fallback. Token info carries an aggregate holder
+distribution (bucket shares such as top-10 %, plus a holder count),
+not per-holder balances, so bucket mode can feed the top-10 risk
+rules but never fabricates individual holder rows. (The older
+CoinGecko /holders endpoint returns 404 on current plans and is not
+used.) Otherwise holder concentration degrades gracefully and the
+memo discloses the reason. Point SOLANA_RPC_URL at a dedicated RPC
+(e.g. a free Helius key) for the most reliable holder data.
 """
 from __future__ import annotations
 
@@ -27,11 +31,11 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import settings
-from .models import HolderInfo, OnchainSnapshot, Sourced
+from .models import HolderBuckets, HolderInfo, OnchainSnapshot, Sourced
 
-CG_HOLDERS_URL = (
+CG_TOKEN_INFO_URL = (
     "https://pro-api.coingecko.com/api/v3/onchain"
-    "/networks/solana/tokens/{mint}/holders"
+    "/networks/solana/tokens/{mint}/info"
 )
 
 # JSON-RPC error codes / message fragments that mean "this endpoint
@@ -270,55 +274,42 @@ class SolanaRPC:
             )
         return holders
 
-    def parse_cg_holders(self, payload: dict, supply_ui: float | None) -> list[HolderInfo]:
-        """Parse the CoinGecko Onchain token-holders payload defensively:
-        holder rows may carry balance/percentage under slightly
-        different keys across plan tiers."""
-        rows = payload.get("data") or payload.get("holders") or []
-        holders: list[HolderInfo] = []
-        for row in rows:
-            attrs = row.get("attributes") or row
-            address = (
-                attrs.get("address")
-                or attrs.get("owner")
-                or attrs.get("wallet_address")
-                or row.get("id", "")
-            )
-            amount = None
-            for key in ("balance", "ui_amount", "uiAmount", "amount"):
-                if attrs.get(key) is not None:
-                    try:
-                        amount = float(attrs[key])
-                    except (TypeError, ValueError):
-                        amount = None
-                    break
-            pct = None
-            for key in ("percentage", "pct", "share_pct", "percent"):
-                if attrs.get(key) is not None:
-                    try:
-                        pct = float(attrs[key])
-                    except (TypeError, ValueError):
-                        pct = None
-                    break
-            if pct is None and amount is not None and supply_ui:
-                pct = amount / supply_ui * 100
-            if pct is None:
-                continue
-            holders.append(
-                HolderInfo(
-                    address=str(address),
-                    ui_amount=amount if amount is not None else 0.0,
-                    pct_of_supply=round(pct, 4),
-                )
-            )
-        holders.sort(key=lambda h: h.pct_of_supply, reverse=True)
-        return holders[:20]
+    def parse_cg_holder_buckets(self, payload: dict) -> HolderBuckets | None:
+        """Parse data.attributes.holders from a CoinGecko token-info
+        payload: {count, distribution_percentage {top_10, 11_20,
+        21_40, rest} as string percentages, last_updated}. Returns
+        None when the holders block is absent; individual fields are
+        None-safe so a partial block still yields what it carries."""
+        attrs = (payload.get("data") or {}).get("attributes") or {}
+        holders = attrs.get("holders")
+        if not isinstance(holders, dict):
+            return None
+        count = holders.get("count")
+        try:
+            count = int(count) if count is not None else None
+        except (TypeError, ValueError):
+            count = None
+        buckets_pct: dict[str, float] = {}
+        dist = holders.get("distribution_percentage")
+        if isinstance(dist, dict):
+            for key, raw in dist.items():
+                try:
+                    buckets_pct[str(key)] = round(float(raw), 4)
+                except (TypeError, ValueError):
+                    continue
+        last_updated = holders.get("last_updated")
+        return HolderBuckets(
+            holder_count=count,
+            top10_pct=buckets_pct.get("top_10"),
+            buckets_pct=buckets_pct,
+            last_updated=str(last_updated) if last_updated is not None else None,
+        )
 
-    async def _cg_holders(self, mint: str, supply_ui: float | None) -> list[HolderInfo]:
+    async def _cg_holder_buckets(self, mint: str) -> HolderBuckets | None:
         client = self._client or httpx.AsyncClient(timeout=self.timeout)
         try:
             resp = await client.get(
-                CG_HOLDERS_URL.format(mint=mint),
+                CG_TOKEN_INFO_URL.format(mint=mint),
                 headers={
                     "Accept": "application/json",
                     "x-cg-pro-api-key": self.cg_api_key,
@@ -330,7 +321,7 @@ class SolanaRPC:
         finally:
             if self._client is None:
                 await client.aclose()
-        return self.parse_cg_holders(payload, supply_ui)
+        return self.parse_cg_holder_buckets(payload)
 
     # ------------------------------------------------------------------
     # fetch
@@ -374,21 +365,49 @@ class SolanaRPC:
                 f"getTokenLargestAccounts unavailable on all "
                 f"{len(self.endpoints)} RPC endpoint(s) ({exc})"
             )
+            have_holder_data = False
             if self.cg_api_key:
                 try:
-                    cg_holders = await self._cg_holders(mint, supply_ui)
-                    if cg_holders:
-                        snap.holders = cg_holders
+                    buckets = await self._cg_holder_buckets(mint)
+                    if buckets is not None and buckets.top10_pct is not None:
+                        snap.holder_buckets = buckets
                         snap.holders_source = (
-                            "CoinGecko Onchain API token holders "
-                            "(RPC largest-accounts unavailable)"
+                            "CoinGecko Onchain API token info "
+                            "(holder distribution buckets; RPC "
+                            "largest-accounts unavailable)"
                         )
+                        snap.holders_endpoint = CG_TOKEN_INFO_URL.format(mint=mint)
                         snap.holders_error = ""
+                        have_holder_data = True
+                        self.attempts_log.append(
+                            "CoinGecko token info holders: ok "
+                            f"(top_10={buckets.top10_pct}%, "
+                            f"holder_count={buckets.holder_count})"
+                        )
+                    elif buckets is not None:
+                        snap.holders_error += (
+                            "; CoinGecko token info returned a holders "
+                            "block without a top-10 distribution"
+                        )
+                        self.attempts_log.append(
+                            "CoinGecko token info holders: no top_10 distribution"
+                        )
                     else:
-                        snap.holders_error += "; CoinGecko holders returned no rows"
+                        snap.holders_error += (
+                            "; CoinGecko token info returned no holder "
+                            "distribution"
+                        )
+                        self.attempts_log.append(
+                            "CoinGecko token info holders: no holders block"
+                        )
                 except Exception as cg_exc:
-                    snap.holders_error += f"; CoinGecko holders fallback failed: {cg_exc}"
-            if not snap.holders:
+                    snap.holders_error += (
+                        f"; CoinGecko token-info fallback failed: {cg_exc}"
+                    )
+                    self.attempts_log.append(
+                        f"CoinGecko token info holders: failed ({cg_exc})"
+                    )
+            if not have_holder_data:
                 snap.holders_error += (
                     "; set SOLANA_RPC_URL to a dedicated RPC (e.g. a free "
                     "Helius key) or COINGECKO_API_KEY for holder data"
