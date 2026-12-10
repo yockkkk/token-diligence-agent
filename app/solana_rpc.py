@@ -83,6 +83,8 @@ class SolanaRPC:
         rate_pass_delays: tuple[float, ...] = (4.0, 10.0),
         cg_api_key: str | None = None,
         clock=time.monotonic,
+        largest_budget_s: float = 7.0,
+        largest_attempt_timeout_s: float = 4.0,
     ):
         if urls:
             self.endpoints = list(urls)
@@ -98,6 +100,12 @@ class SolanaRPC:
         self.rate_pass_delays = tuple(rate_pass_delays)
         self.cg_api_key = settings.coingecko_api_key if cg_api_key is None else cg_api_key
         self._clock = clock
+        # getTokenLargestAccounts is throttled on every public endpoint,
+        # so its chain walk gets a hard time budget; when the budget
+        # runs out the CoinGecko bucket fallback answers instead of
+        # the user waiting through every retry pass.
+        self.largest_budget_s = largest_budget_s
+        self.largest_attempt_timeout_s = largest_attempt_timeout_s
         self._sticky: dict[str, int] = {}
         self._cooldown_until: dict[str, float] = {}
         self.attempts_log: list[str] = []
@@ -105,17 +113,21 @@ class SolanaRPC:
     # ------------------------------------------------------------------
     # transport
     # ------------------------------------------------------------------
-    async def _post_once(self, url: str, method: str, params: list) -> dict:
-        client = self._client or httpx.AsyncClient(timeout=self.timeout)
+    async def _post_once(
+        self, url: str, method: str, params: list, timeout: float | None = None
+    ) -> dict:
+        effective_timeout = self.timeout if timeout is None else timeout
+        client = self._client or httpx.AsyncClient(timeout=effective_timeout)
         try:
             resp = await client.post(
                 url,
                 json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
                 headers={"User-Agent": "token-diligence-agent/1.0"},
+                timeout=httpx.Timeout(effective_timeout),
             )
         except httpx.TimeoutException as exc:
             raise RPCError(
-                f"timeout after {self.timeout}s", retryable=True, cooldown=60.0
+                f"timeout after {effective_timeout}s", retryable=True, cooldown=60.0
             ) from exc
         except httpx.TransportError as exc:
             raise RPCError(
@@ -167,12 +179,33 @@ class SolanaRPC:
             raise RPCError(f"RPC {code}: {message}", retryable=False)
         return payload.get("result") or {}
 
-    async def _call(self, method: str, params: list) -> tuple[dict, str]:
+    async def _call(
+        self,
+        method: str,
+        params: list,
+        budget_s: float | None = None,
+        attempt_timeout: float | None = None,
+    ) -> tuple[dict, str]:
         """Call `method` walking the endpoint chain. Returns
         (result, endpoint_url). Raises RPCError when every endpoint
         has failed. Endpoints in cooldown (recent transport failure,
         block or rate-limit exhaustion) are skipped unless every
-        endpoint is cooling down."""
+        endpoint is cooling down.
+
+        With `budget_s` set, the walk stops once the budget is spent
+        (elapsed wall time or accumulated backoff, whichever is
+        larger): no new attempt starts, and a retry pass whose pause
+        would overrun the budget is skipped. The stop is logged so
+        the memo discloses it."""
+        started = self._clock()
+        slept = 0.0
+
+        def elapsed() -> float:
+            return max(self._clock() - started, slept)
+
+        def budget_spent() -> bool:
+            return budget_s is not None and elapsed() >= budget_s
+
         n = len(self.endpoints)
         start = self._sticky.get(method, 0) % n
         order = [(start + i) % n for i in range(n)]
@@ -188,10 +221,19 @@ class SolanaRPC:
         last_error: RPCError | None = None
         rate_limited_idx: list[int] = []
         for idx in order:
+            if budget_spent():
+                self.attempts_log.append(
+                    f"{method}: time budget {budget_s}s spent; stopping chain"
+                )
+                break
             url = self.endpoints[idx]
             for attempt in range(1, self.attempts_per_endpoint + 1):
+                if budget_spent():
+                    break
                 try:
-                    result = await self._post_once(url, method, params)
+                    result = await self._post_once(
+                        url, method, params, timeout=attempt_timeout
+                    )
                 except RPCError as exc:
                     last_error = exc
                     self.attempts_log.append(
@@ -201,6 +243,7 @@ class SolanaRPC:
                         delay = exc.retry_after
                         if delay is None:
                             delay = min(0.5 * (2 ** (attempt - 1)), 4.0)
+                        slept += delay
                         await self._sleep(delay)
                         continue
                     if exc.rate_limited:
@@ -219,16 +262,27 @@ class SolanaRPC:
         for pass_no, delay in enumerate(self.rate_pass_delays, start=2):
             if not rate_limited_idx:
                 break
+            if budget_s is not None and elapsed() + delay > budget_s:
+                self.attempts_log.append(
+                    f"{method}: pass {pass_no} skipped; its {delay}s pause "
+                    f"would overrun the {budget_s}s time budget"
+                )
+                break
             self.attempts_log.append(
                 f"{method}: pass {pass_no} over {len(rate_limited_idx)} "
                 f"rate-limited endpoint(s) after {delay}s"
             )
+            slept += delay
             await self._sleep(delay)
             still_limited: list[int] = []
             for idx in rate_limited_idx:
+                if budget_spent():
+                    break
                 url = self.endpoints[idx]
                 try:
-                    result = await self._post_once(url, method, params)
+                    result = await self._post_once(
+                        url, method, params, timeout=attempt_timeout
+                    )
                 except RPCError as exc:
                     last_error = exc
                     self.attempts_log.append(
@@ -353,7 +407,12 @@ class SolanaRPC:
         except Exception:
             pass  # authority info is a bonus signal, not a hard dependency
         try:
-            largest, holders_url = await self._call("getTokenLargestAccounts", [mint])
+            largest, holders_url = await self._call(
+                "getTokenLargestAccounts",
+                [mint],
+                budget_s=self.largest_budget_s,
+                attempt_timeout=self.largest_attempt_timeout_s,
+            )
             snap.holders = self.parse_holders(largest, supply_ui)
             snap.holders_endpoint = holders_url
             snap.holders_source = (

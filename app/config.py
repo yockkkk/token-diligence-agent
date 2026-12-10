@@ -33,6 +33,10 @@ class Settings:
     llm_model: str = os.getenv("LLM_MODEL", "gpt-4o-mini")
     host: str = os.getenv("HOST", "127.0.0.1")
     port: int = int(os.getenv("PORT", "8000"))
+    # Finished memos are cached briefly so repeat views of the same
+    # token return instantly; the memo keeps its original fetch
+    # timestamps, and the step stream discloses cache hits.
+    analysis_cache_ttl_s: int = int(os.getenv("ANALYSIS_CACHE_TTL_S", "600"))
 
     @property
     def coingecko_mode(self) -> str:

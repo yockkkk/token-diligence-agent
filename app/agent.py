@@ -9,7 +9,10 @@ narrative paragraph from the same sourced numbers (numbers never change).
 """
 from __future__ import annotations
 
+import asyncio
+import copy
 import re
+import time
 from collections.abc import AsyncIterator
 
 import httpx
@@ -35,6 +38,38 @@ PROVIDER_ALIASES = {
     "cg": "coingecko",
     "geckoterminal": "coingecko",
 }
+
+
+# Finished memos cached per (query, canonical provider) for
+# settings.analysis_cache_ttl_s seconds. A cache hit returns the
+# memo with its original fetch timestamps intact and is disclosed
+# in the step stream; it exists so repeat views during a demo or
+# judging session return instantly instead of re-walking every API.
+_MEMO_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+
+
+def clear_memo_cache() -> None:
+    _MEMO_CACHE.clear()
+
+
+def _cache_get(query: str, provider: str) -> dict | None:
+    ttl = settings.analysis_cache_ttl_s
+    if ttl <= 0:
+        return None
+    hit = _MEMO_CACHE.get((query.upper(), provider))
+    if hit is None:
+        return None
+    stored_at, memo = hit
+    if time.monotonic() - stored_at > ttl:
+        _MEMO_CACHE.pop((query.upper(), provider), None)
+        return None
+    return copy.deepcopy(memo)
+
+
+def _cache_put(query: str, provider: str, memo: dict) -> None:
+    if settings.analysis_cache_ttl_s <= 0:
+        return
+    _MEMO_CACHE[(query.upper(), provider)] = (time.monotonic(), copy.deepcopy(memo))
 
 
 def normalize_provider(provider_name: str) -> tuple[str, str | None]:
@@ -309,6 +344,14 @@ async def run_analysis(query: str, provider_name: str) -> AsyncIterator[dict]:
     if provider_note:
         yield {"type": "step", "step": "resolve", "message": provider_note}
 
+    cached = _cache_get(query, provider_name)
+    if cached is not None:
+        yield {"type": "step", "step": "memo",
+               "message": f"Served from the {settings.analysis_cache_ttl_s // 60}-minute "
+                          f"memo cache (figures fetched at {cached.get('generated_at')})"}
+        yield {"type": "memo", "memo": cached}
+        return
+
     cg = CoinGeckoProvider()
     mint: str | None = query if BASE58_RE.match(query) else None
     symbol: str | None = None if mint else query.upper()
@@ -364,24 +407,51 @@ async def run_analysis(query: str, provider_name: str) -> AsyncIterator[dict]:
                            "message": f"Resolved to mint {mint} "
                                       f"({resolution['rationale']})"}
         yield {"type": "step", "step": "market", "message": f"Fetching CoinMarketCap quotes for {symbol}"}
-        snap = await cmc.fetch_by_symbol(symbol or "", resolved=resolved)
+        # Market figures, CoinGecko pool enrichment and the Solana RPC
+        # snapshot are independent once the mint is known, so they run
+        # concurrently instead of back to back.
+        async def _cg_pools(m: str):
+            try:
+                return await cg.fetch(m)
+            except Exception as exc:  # noqa: BLE001 - enrichment is optional
+                return exc
+
+        if mint:
+            yield {"type": "step", "step": "market",
+                   "message": "Enriching with CoinGecko onchain pools for liquidity structure"}
+            yield {"type": "step", "step": "onchain",
+                   "message": "Reading Solana RPC: supply, authorities, largest accounts"}
+            snap, cg_snap, onchain = await asyncio.gather(
+                cmc.fetch_by_symbol(symbol or "", resolved=resolved),
+                _cg_pools(mint),
+                SolanaRPC().fetch(mint),
+            )
+        else:
+            snap = await cmc.fetch_by_symbol(symbol or "", resolved=resolved)
+            mint = snap.mint
+            if mint:
+                yield {"type": "step", "step": "market",
+                       "message": "Enriching with CoinGecko onchain pools for liquidity structure"}
+                yield {"type": "step", "step": "onchain",
+                       "message": "Reading Solana RPC: supply, authorities, largest accounts"}
+                cg_snap, onchain = await asyncio.gather(
+                    _cg_pools(mint), SolanaRPC().fetch(mint)
+                )
+            else:
+                cg_snap, onchain = None, await SolanaRPC().fetch("")
         for ev in drain_notes(cmc, "cmc"):
             yield ev
         mint = mint or snap.mint
         if resolution:
             snap.extra["resolution"] = _resolution_summary(resolution)
-        if mint:
-            yield {"type": "step", "step": "market",
-                   "message": "Enriching with CoinGecko onchain pools for liquidity structure"}
-            try:
-                cg_snap = await cg.fetch(mint)
-                for ev in drain_notes(cg, "cg"):
-                    yield ev
-                snap.pools = cg_snap.pools
-                if snap.total_liquidity_usd is None or snap.total_liquidity_usd.value is None:
-                    snap.total_liquidity_usd = cg_snap.total_liquidity_usd
-            except Exception as exc:
-                snap.extra["pool_enrichment_error"] = str(exc)
+        if isinstance(cg_snap, Exception):
+            snap.extra["pool_enrichment_error"] = str(cg_snap)
+        elif cg_snap is not None:
+            for ev in drain_notes(cg, "cg"):
+                yield ev
+            snap.pools = cg_snap.pools
+            if snap.total_liquidity_usd is None or snap.total_liquidity_usd.value is None:
+                snap.total_liquidity_usd = cg_snap.total_liquidity_usd
     else:
         if not mint:
             # Scored resolution: every same-symbol candidate is scored on
@@ -478,15 +548,15 @@ async def run_analysis(query: str, provider_name: str) -> AsyncIterator[dict]:
                                       f"{symbol}; keeping CoinGecko resolution"}
         yield {"type": "step", "step": "market",
                "message": f"Fetching CoinGecko onchain data ({settings.coingecko_mode})"}
-        snap = await cg.fetch(mint)
+        yield {"type": "step", "step": "onchain",
+               "message": "Reading Solana RPC: supply, authorities, largest accounts"}
+        snap, onchain = await asyncio.gather(
+            cg.fetch(mint), SolanaRPC().fetch(mint or "")
+        )
         for ev in drain_notes(cg, "cg"):
             yield ev
         if resolution:
             snap.extra["resolution"] = _resolution_summary(resolution)
-
-    yield {"type": "step", "step": "onchain",
-           "message": "Reading Solana RPC: supply, authorities, largest accounts"}
-    onchain = await SolanaRPC().fetch(mint or snap.mint)
 
     yield {"type": "step", "step": "metrics", "message": "Computing liquidity, concentration and valuation metrics"}
     metrics = compute_metrics(snap, onchain)
@@ -502,4 +572,5 @@ async def run_analysis(query: str, provider_name: str) -> AsyncIterator[dict]:
         memo["narrative_source"] = f"LLM ({settings.llm_model}) over sourced figures"
     else:
         memo["narrative_source"] = "Deterministic template over sourced figures"
+    _cache_put(query, provider_name, memo)
     yield {"type": "memo", "memo": memo}

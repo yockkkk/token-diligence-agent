@@ -346,11 +346,33 @@ def test_third_pass_succeeds_after_two_rate_limit_rounds():
                 return httpx.Response(429, text="limited")
         return httpx.Response(200, json=ok_for(method_of(request)))
 
-    rpc, sleeps = make_rpc(handler, urls=(EP_A, EP_B), rate_pass_delays=(4.0, 10.0))
+    rpc, sleeps = make_rpc(
+        handler, urls=(EP_A, EP_B), rate_pass_delays=(4.0, 10.0), largest_budget_s=60.0
+    )
     snap = asyncio.run(rpc.fetch(BONK))
     assert len(snap.holders) == 2
     assert 4.0 in sleeps and 10.0 in sleeps
     assert any("pass 3: ok" in a for a in snap.rpc_attempts)
+
+
+def test_largest_accounts_budget_skips_late_passes():
+    calls = {"largest": 0}
+
+    def handler(request):
+        if method_of(request) == "getTokenLargestAccounts":
+            calls["largest"] += 1
+            return httpx.Response(429, text="limited")
+        return httpx.Response(200, json=ok_for(method_of(request)))
+
+    # Default 7s budget: pass 1 backoffs (0.5+0.5) plus the 4s pass-2
+    # pause fit, but pass 3's 10s pause would overrun the budget, so
+    # the walk stops and holder data degrades instead of waiting.
+    rpc, sleeps = make_rpc(handler, urls=(EP_A, EP_B), cg_api_key="")
+    snap = asyncio.run(rpc.fetch(BONK))
+    assert snap.holders == []
+    assert 10.0 not in sleeps
+    assert any("pass 3 skipped" in a for a in snap.rpc_attempts)
+    assert "all 2 RPC endpoint(s)" in snap.holders_error
 
 
 def test_all_cooled_down_still_tries_chain():
