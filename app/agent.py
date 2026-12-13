@@ -483,7 +483,20 @@ async def run_analysis(query: str, provider_name: str) -> AsyncIterator[dict]:
                            "message": f"CoinMarketCap cross-check unavailable ({exc}); "
                                       "keeping CoinGecko resolution"}
                 cmc_mint = (cmc_resolved or {}).get("mint") or ""
-                if cmc_mint and cmc_mint == mint:
+                if cmc_mint and not BASE58_RE.match(cmc_mint):
+                    # CMC's platform address is on another chain (e.g.
+                    # USDC's Ethereum contract): not a Solana mint, so
+                    # it cannot override the CoinGecko resolution.
+                    resolution["cmc_crosscheck"] = {
+                        "status": "no_solana_address",
+                        "cmc_id": cmc_resolved.get("id"),
+                    }
+                    yield {"type": "step", "step": "resolve",
+                           "message": f"CoinMarketCap map lists a non-Solana "
+                                      f"platform address for {symbol} "
+                                      f"({cmc_mint}); keeping CoinGecko "
+                                      "resolution"}
+                elif cmc_mint and cmc_mint == mint:
                     resolution["cmc_crosscheck"] = {
                         "status": "agree",
                         "cmc_mint": cmc_mint,

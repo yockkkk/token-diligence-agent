@@ -309,3 +309,31 @@ def test_agent_direct_mint_input_skips_resolution(monkeypatch, no_keys):
     assert "IMPOSTOR_TOKENS" not in {f["code"] for f in memo["risk"]["flags"]}
     messages = [e.get("message", "") for e in events]
     assert not any("rejected" in m for m in messages)
+
+
+def test_agent_cmc_crosscheck_ignores_non_solana_address(monkeypatch, no_keys):
+    # CMC's platform address for multi-chain tokens (e.g. USDC) is the
+    # Ethereum contract; it must not override the Solana resolution.
+    monkeypatch.setattr(settings, "cmc_api_key", "test-key-not-real")
+    wire_agent(monkeypatch, make_handler())
+
+    async def fake_cmc_resolve(self, symbol):
+        return {
+            "id": 3408,
+            "name": "USDC",
+            "symbol": "USDC",
+            "mint": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "rank": 7,
+            "source": "GET /v1/cryptocurrency/map",
+        }
+
+    monkeypatch.setattr(CMCProvider, "resolve_symbol", fake_cmc_resolve)
+    events = collect_events("BONK")
+
+    messages = [e.get("message", "") for e in events]
+    assert any("non-Solana" in m for m in messages)
+    assert not any("switching" in m for m in messages)
+
+    memo = [e["memo"] for e in events if e["type"] == "memo"][0]
+    assert memo["token"]["mint"] == BONK_MINT
+    assert memo["resolution"]["cmc_crosscheck"]["status"] == "no_solana_address"
